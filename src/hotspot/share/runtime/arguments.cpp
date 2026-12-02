@@ -2590,10 +2590,10 @@ jint Arguments::parse_each_vm_init_arg(const JavaVMInitArgs* args, bool* patch_m
         return JNI_ERR;
 #endif
       }
-    // -Xluau: lightweight interpreter-first mode for the Javau/OpenJDK fork.
+    // -Xjavau: lightweight interpreter-first mode for the Javau/OpenJDK fork.
     // Reuse HotSpot's supported interpreter path rather than introducing
     // another source-language runtime or VM.
-    } else if (match_option(option, "-Xluau")) {
+    } else if (match_option(option, "-Xjavau")) {
           set_mode_flags(_int);
           // Avoid background compilation work for deterministic execution.
           FLAG_SET_CMDLINE(BackgroundCompilation, false);

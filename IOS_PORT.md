@@ -1,6 +1,6 @@
 # iOS port plan
 
-This fork keeps Java/.class/JAR compatibility and uses an interpreter-first runtime on iOS. It does not generate executable code at runtime. The `-Xluau` mode is shared by desktop and iOS and reuses HotSpot's existing interpreter-only path.
+This fork keeps Java/.class/JAR compatibility and uses an interpreter-first runtime on iOS. It does not generate executable code at runtime. The `-Xjavau` mode is shared by desktop and iOS and reuses HotSpot's existing interpreter-only path.
 
 ## iOS constraints and design
 
@@ -13,7 +13,7 @@ This fork keeps Java/.class/JAR compatibility and uses an interpreter-first runt
 
 ## Stages
 
-1. `-Xluau` interpreter-first mode on desktop (implemented in `arguments.cpp`).
+1. `-Xjavau` interpreter-first mode on desktop (implemented in `arguments.cpp`).
 2. Darwin/arm64 configuration and iOS launcher.
 3. Compile-time exclusion of JIT/dynamic-code paths for the iOS image.
 4. Minimal module image and class/resource bundle integration.

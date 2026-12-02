@@ -48,8 +48,8 @@ jobs:
 
       - name: Check XJavau option is present
         run: |
-          grep -q 'match_option(option, "-Xjavau")' src/hotspot/share/runtime/arguments.cpp
-          grep -q '\f\[V\]-Xjavau\f\[R\]' src/java.base/share/man/java.1
+          grep -q -F -- 'match_option(option, "-Xjavau")' src/hotspot/share/runtime/arguments.cpp
+          grep -q -F -- '\f[V]-Xjavau\f[R]' src/java.base/share/man/java.1
 
       - name: Compile bridge for iOS Simulator arm64
         env:

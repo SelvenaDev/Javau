@@ -63,7 +63,9 @@ env:
 jobs:
   build-windows:
     name: build
-    runs-on: windows-2025
+    # Keep this workflow on the VS 2022 image. windows-2025 is migrating to
+    # Visual Studio 2026, where versioned component IDs have changed.
+    runs-on: windows-2022
     defaults:
       run:
         shell: bash
@@ -102,7 +104,13 @@ jobs:
         id: toolchain-check
         run: |
           set +e
-          '/c/Program Files/Microsoft Visual Studio/2022/Enterprise/vc/auxiliary/build/vcvars64.bat' -vcvars_ver=${{ inputs.msvc-toolset-version }}
+          VSWHERE='/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe'
+          VS_PATH=$("$VSWHERE" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>/dev/null)
+          if [ -n "$VS_PATH" ] && [ -f "$VS_PATH/vc/auxiliary/build/vcvars64.bat" ]; then
+            "$(cygpath "$VS_PATH")/vc/auxiliary/build/vcvars64.bat" -vcvars_ver=${{ inputs.msvc-toolset-version }}
+          else
+            false
+          fi
           if [ $? -eq 0 ]; then
             echo "Toolchain is already installed"
             echo "toolchain-installed=true" >> $GITHUB_OUTPUT
@@ -114,9 +122,17 @@ jobs:
       - name: 'Install toolchain and dependencies'
         run: |
           # Run Visual Studio Installer
+          VSWHERE='/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe'
+          VS_PATH=$("$VSWHERE" -latest -products '*' -property installationPath 2>/dev/null)
+          if [ -z "$VS_PATH" ]; then
+            VS_PATH='C:\Program Files\Microsoft Visual Studio\2022\Enterprise'
+          fi
           '/c/Program Files (x86)/Microsoft Visual Studio/Installer/vs_installer.exe' \
-            modify --quiet --installPath 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise' \
-            --add Microsoft.VisualStudio.Component.VC.${{ inputs.msvc-toolset-version }}.${{ inputs.msvc-toolset-architecture }}
+            modify --quiet --installPath "$VS_PATH" \
+            --add Microsoft.VisualStudio.Workload.VCTools \
+            --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+            $([[ "${{ inputs.msvc-toolset-architecture }}" == "arm64" ]] && echo '--add Microsoft.VisualStudio.Component.VC.Tools.ARM64') \
+            --includeRecommended
         if: steps.toolchain-check.outputs.toolchain-installed != 'true'
 
       - name: 'Configure'

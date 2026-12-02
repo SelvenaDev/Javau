@@ -136,16 +136,17 @@ jobs:
         if: steps.toolchain-check.outputs.toolchain-installed != 'true'
 
       - name: 'Configure'
-        run: >
-          bash configure
-          --with-conf-name=${{ inputs.platform }}
-          ${{ matrix.flags }}
-          --with-version-opt=${GITHUB_ACTOR}-${GITHUB_SHA}
-          --with-boot-jdk=${{ steps.bootjdk.outputs.path }}
-          --with-jtreg=${{ steps.jtreg.outputs.path }}
-          --with-gtest=${{ steps.gtest.outputs.path }}
-          --with-msvc-toolset-version=${{ inputs.msvc-toolset-version }}
-          --with-jmod-compress=zip-1
+        run: |
+          export PATH="${MSYS2_ROOT}/usr/bin:${MSYS2_ROOT}/mingw64/bin:${PATH}"
+          bash configure \
+            --with-conf-name=${{ inputs.platform }} \
+            ${{ matrix.flags }} \
+            --with-version-opt=${GITHUB_ACTOR}-${GITHUB_SHA} \
+            --with-boot-jdk=${{ steps.bootjdk.outputs.path }} \
+            --with-jtreg=${{ steps.jtreg.outputs.path }} \
+            --with-gtest=${{ steps.gtest.outputs.path }} \
+            --with-msvc-toolset-version=${{ inputs.msvc-toolset-version }} \
+            --with-jmod-compress=zip-1 \
           ${{ inputs.extra-conf-options }} ${{ inputs.configure-arguments }} || (
           echo "Dumping config.log:" &&
           cat config.log &&

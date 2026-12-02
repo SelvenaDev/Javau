@@ -40,5 +40,12 @@ runs:
       # We can't run bash until this is completed, so stick with pwsh
     - name: 'Set MSYS2 path'
       run: |
-        echo "${{ steps.msys2.outputs.msys2-location }}/usr/bin" >> $env:GITHUB_PATH
+        $location = '${{ steps.msys2.outputs.msys2-location }}'
+        $unixLocation = $location -replace '\\', '/'
+        if ($unixLocation -match '^([A-Za-z]):') {
+          $unixLocation = '/' + $Matches[1].ToLower() + $unixLocation.Substring(2)
+        }
+        "MSYS2_ROOT=$unixLocation" >> $env:GITHUB_ENV
+        "$location/usr/bin" >> $env:GITHUB_PATH
+        "$location/mingw64/bin" >> $env:GITHUB_PATH
       shell: pwsh

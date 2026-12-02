@@ -150,10 +150,6 @@ jobs:
           echo "Dumping config.log:" &&
           cat config.log &&
           exit 1)
-        env:
-          # We need a minimal PATH on Windows
-          # Set PATH to "", so just GITHUB_PATH is included
-          PATH: ''
         shell: env /usr/bin/bash --login -eo pipefail {0}
 
       - name: 'Build'

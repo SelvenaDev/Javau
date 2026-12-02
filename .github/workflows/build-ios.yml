@@ -1,0 +1,99 @@
+name: Build (iOS / XJavau)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'ios/**'
+      - 'src/hotspot/**'
+      - 'src/java.base/share/man/java.1'
+      - '.github/workflows/build-ios.yml'
+  push:
+    branches: [ main ]
+    paths:
+      - 'ios/**'
+      - 'src/hotspot/**'
+      - 'src/java.base/share/man/java.1'
+      - '.github/workflows/build-ios.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  ios-bridge:
+    name: Compile XJavau iOS bridge
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          # macOS 14 provides the iOS Simulator and device SDKs used below.
+          xcode-version: latest-stable
+
+      - name: Install boot JDK for JNI headers
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Show Apple toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-path
+          java -version
+
+      - name: Check XJavau option is present
+        run: |
+          grep -q 'match_option(option, "-Xjavau")' src/hotspot/share/runtime/arguments.cpp
+          grep -q '\f\[V\]-Xjavau\f\[R\]' src/java.base/share/man/java.1
+
+      - name: Compile bridge for iOS Simulator arm64
+        env:
+          SDKROOT: ${{ runner.temp }}/iphonesimulator.sdk
+        run: |
+          SDKROOT="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          JNI_INCLUDE="$JAVA_HOME/include"
+          JNI_DARWIN_INCLUDE="$JAVA_HOME/include/darwin"
+          xcrun --sdk iphonesimulator clang++ \
+            -target arm64-apple-ios-simulator \
+            -std=c++17 -fobjc-arc -fsyntax-only \
+            -isysroot "$SDKROOT" \
+            -I"$JNI_INCLUDE" -I"$JNI_DARWIN_INCLUDE" \
+            ios/XJavauRuntime.mm
+
+      - name: Compile bridge for iOS device arm64
+        env:
+          SDKROOT: ${{ runner.temp }}/iphoneos.sdk
+        run: |
+          SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          JNI_INCLUDE="$JAVA_HOME/include"
+          JNI_DARWIN_INCLUDE="$JAVA_HOME/include/darwin"
+          xcrun --sdk iphoneos clang++ \
+            -target arm64-apple-ios \
+            -std=c++17 -fobjc-arc -fsyntax-only \
+            -isysroot "$SDKROOT" \
+            -I"$JNI_INCLUDE" -I"$JNI_DARWIN_INCLUDE" \
+            ios/XJavauRuntime.mm
+
+      - name: Package iOS integration sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: xjavau-ios-bridge
+          path: |
+            ios/XJavauRuntime.h
+            ios/XJavauRuntime.mm
+            ios/README.md
+
+  ios-runtime-status:
+    name: Report native runtime port status
+    runs-on: macos-14
+    needs: ios-bridge
+    steps:
+      - name: Explain runtime boundary
+        run: |
+          echo 'The bridge is compilable for iOS arm64.'
+          echo 'The full OpenJDK/HotSpot iOS image still requires a Darwin/iOS native port.'
+          echo 'This workflow intentionally does not claim that an iOS app can run until that image is linked.'

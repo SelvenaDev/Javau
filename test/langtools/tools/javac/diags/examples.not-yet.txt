@@ -221,3 +221,9 @@ compiler.warn.restricted.method
 # Pending removal
 compiler.note.implicit.annotation.processing
 compiler.warn.proc.use.proc.or.implicit
+
+# Javau interpolated-string diagnostics are covered by the parser tests,
+# but do not yet have standalone javac diagnostic examples.
+compiler.err.javau.interpolation.invalid.hole
+compiler.err.javau.interpolation.missing.close.brace
+compiler.err.javau.interpolation.unmatched.brace

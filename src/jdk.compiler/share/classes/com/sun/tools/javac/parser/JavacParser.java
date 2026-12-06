@@ -929,6 +929,99 @@ public class JavacParser implements Parser {
         nextToken();
         return t;
     }
+
+    /**
+     * Parse Javau's deliberately small interpolated-string form: f"...{name}...".
+     * Only simple identifiers are accepted inside braces. Doubled braces are
+     * interpreted as literal braces.
+     */
+    private JCExpression javauInterpolatedString(int prefixPos) {
+        nextToken(); // consume the f prefix; the string literal is now current
+        String value = token.stringVal();
+        int valuePos = token.pos + 1;
+        int stringEndPos = token.endPos;
+        nextToken();
+
+        ListBuffer<JCExpression> parts = new ListBuffer<>();
+        StringBuilder text = new StringBuilder();
+        int textStart = 0;
+        boolean hasInterpolation = false;
+
+        for (int i = 0; i < value.length();) {
+            char ch = value.charAt(i);
+            if (ch == '{') {
+                if (i + 1 < value.length() && value.charAt(i + 1) == '{') {
+                    if (text.isEmpty()) textStart = i;
+                    text.append('{');
+                    i += 2;
+                    continue;
+                }
+
+                int close = value.indexOf('}', i + 1);
+                if (close < 0) {
+                    log.error(DiagnosticFlag.SYNTAX, prefixPos,
+                            Errors.JavauInterpolationMissingCloseBrace);
+                    return toP(F.at(prefixPos).Erroneous());
+                }
+
+                String identifier = value.substring(i + 1, close);
+                if (!SourceVersion.isIdentifier(identifier) ||
+                        SourceVersion.isKeyword(identifier)) {
+                    log.error(DiagnosticFlag.SYNTAX, prefixPos,
+                            Errors.JavauInterpolationInvalidHole);
+                    return toP(F.at(prefixPos).Erroneous());
+                }
+
+                if (!text.isEmpty()) {
+                    parts.append(toP(F.at(valuePos + textStart)
+                            .Literal(TypeTag.CLASS, text.toString())));
+                    text.setLength(0);
+                }
+                parts.append(toP(F.at(valuePos + i)
+                        .Ident(names.fromString(identifier))));
+                hasInterpolation = true;
+                i = close + 1;
+            } else if (ch == '}') {
+                if (i + 1 < value.length() && value.charAt(i + 1) == '}') {
+                    if (text.isEmpty()) textStart = i;
+                    text.append('}');
+                    i += 2;
+                } else {
+                    log.error(DiagnosticFlag.SYNTAX, prefixPos,
+                            Errors.JavauInterpolationUnmatchedBrace);
+                    return toP(F.at(prefixPos).Erroneous());
+                }
+            } else {
+                if (text.isEmpty()) textStart = i;
+                text.append(ch);
+                i++;
+            }
+        }
+
+        if (!text.isEmpty()) {
+            parts.append(toP(F.at(valuePos + textStart)
+                    .Literal(TypeTag.CLASS, text.toString())));
+        }
+
+        if (!hasInterpolation) {
+            JCExpression literal = toP(F.at(prefixPos)
+                    .Literal(TypeTag.CLASS, text.toString()));
+            storeEnd(literal, stringEndPos);
+            return literal;
+        }
+
+        JCExpression result = null;
+        for (JCExpression part : parts) {
+            if (result == null && !(part instanceof JCLiteral)) {
+                result = F.at(prefixPos).Literal(TypeTag.CLASS, "");
+            }
+            result = result == null ? part :
+                    F.at(prefixPos).Binary(optag(TokenKind.PLUS), result, part);
+        }
+        storeEnd(result, stringEndPos);
+        return toP(result);
+    }
+
     //where
         boolean isZero(String s) {
             char[] cs = s.toCharArray();
@@ -1551,6 +1644,12 @@ public class JavacParser implements Parser {
             }
             break;
         case UNDERSCORE: case IDENTIFIER: case ASSERT: case ENUM:
+            if (typeArgs == null && isMode(EXPR) && token.kind == IDENTIFIER &&
+                    token.name() == names.fromString("f") &&
+                    peekToken(STRINGLITERAL) && S.token(1).pos == token.endPos) {
+                t = javauInterpolatedString(pos);
+                break;
+            }
             if (typeArgs != null) return illegal();
             if (isMode(EXPR) && !isMode(NOLAMBDA) && peekToken(ARROW)) {
                 t = lambdaExpressionOrStatement(false, false, pos);

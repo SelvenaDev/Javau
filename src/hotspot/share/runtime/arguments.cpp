@@ -2531,12 +2531,11 @@ jint Arguments::parse_each_vm_init_arg(const JavaVMInitArgs* args, JVMFlagOrigin
         return JNI_ERR;
 #endif
       }
-    // -Xjavau: interpreter-only mode for the Javau/OpenJDK fork.
-    // Reuse HotSpot's supported interpreter path and suppress background compilation.
+    // -Xjavau: JIT-enabled performance mode for the Javau/OpenJDK fork.
+    // Keep HotSpot's mixed interpreter/JIT pipeline and background compilation.
     } else if (match_option(option, "-Xjavau")) {
-          set_mode_flags(_int);
+          set_mode_flags(_mixed);
           mode_flag_cmd_line = true;
-          FLAG_SET_CMDLINE(BackgroundCompilation, false);
     // -Xint
     } else if (match_option(option, "-Xint")) {
           set_mode_flags(_int);

@@ -715,10 +715,9 @@ the Java HotSpot Virtual Machine.
 :   Shows additional diagnostic messages.
 
 `-Xjavau`
-:   Runs the application in this fork's interpreter-only mode. JIT compilation
-    and background compilation are disabled. This mode is intended for
-    environments where runtime code generation is unavailable; application
-    performance can be significantly lower than in the default mode.
+:   Runs the application in this fork's JIT-enabled mixed mode. Hot methods are
+    compiled by HotSpot's tiered C1/C2 compilers and compilation can run in the
+    background. Use `-Xint` for interpreter-only execution.
 
 `-Xint`
 :   Runs the application in interpreted-only mode. Compilation to native code

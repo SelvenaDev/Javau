@@ -2,7 +2,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Starts an embedded, interpreter-only XJavau VM and invokes a Java main class.
+/// Starts an embedded, interpreter-only Javau VM and invokes a Java main class.
 /// The supplied classpath should point to JAR/class resources bundled in the app.
 @interface XJavauRuntime : NSObject
 

@@ -1,6 +1,6 @@
 # XJavau on iOS
 
-This experimental bridge targets the OpenJDK 25.0.5.1-based Javau source tree. `XJavauRuntime` is an Objective-C++ bridge for embedding the interpreter-only XJavau runtime in an iOS app. It uses the JNI Invocation API and passes `-Xjavau` before launching a Java `main(String[])` method.
+This experimental bridge targets the OpenJDK 25.0.5.1-based Javau source tree. `XJavauRuntime` is an Objective-C++ bridge for embedding the interpreter-only Javau runtime in an iOS app. It uses the JNI Invocation API and passes `-Xint` before launching a Java `main(String[])` method.
 
 ## App integration
 
@@ -19,7 +19,7 @@ This experimental bridge targets the OpenJDK 25.0.5.1-based Javau source tree. `
 
 ## Restrictions
 
-- JIT and runtime-generated executable code are not used.
+- JIT and runtime-generated executable code are not used; `-Xint` is enforced by the bridge.
 - The runtime is statically embedded; there is no dynamic JVM loading.
 - Desktop-only services such as Attach/JVMTI agents must be disabled for the iOS image.
 - The final build and code signing require macOS, Xcode, and an Apple SDK. Linux cannot produce a signed iOS app.

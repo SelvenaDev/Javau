@@ -5,7 +5,7 @@ The repository contains an iOS JNI launcher/bridge prototype and source-level ch
 ## Execution modes and build variants
 
 - The ordinary `server` JVM build includes HotSpot's interpreter and tiered C1/C2 JIT compilers. This remains the recommended desktop mode.
-- `-Xjavau` selects HotSpot's interpreter-only mode for one process and disables compilation at runtime. The server binary still contains the compiler implementation, so this flag is not a compiler-free mobile build or a compile-time security boundary.
+- `-Xjavau` selects HotSpot's mixed interpreter/JIT performance mode for one process. Use `-Xint` for interpreter-only execution. The server binary still contains the compiler implementation, so neither flag is a compiler-free mobile build or a compile-time security boundary.
 - OpenJDK's `core` JVM variant is documented as interpreter-only with no compiler. It is a more appropriate starting point for a compiler-free port on platforms supported by the build system, but this repository has not built or validated an iOS `core` image. Linux/host support does not imply Darwin/iOS support.
 
 ## Work required for a real iOS runtime

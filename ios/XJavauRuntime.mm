@@ -17,10 +17,10 @@ static NSString * const XJavauErrorDomain = @"dev.selvena.javau.xjavau";
         return NO;
     }
 
-    // XJavau is deliberately interpreter-only on iOS. The VM must be linked
-    // statically into the app; no dlopen or runtime code generation is used.
+    // iOS is deliberately interpreter-only. The VM must be linked statically
+    // into the app; no dlopen or runtime code generation is used.
     const char *options[] = {
-        "-Xjavau",
+        "-Xint",
         [[NSString stringWithFormat:@"-Djava.class.path=%@", classpath] UTF8String]
     };
     JavaVMOption vmOptions[2];

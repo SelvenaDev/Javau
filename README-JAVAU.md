@@ -1,13 +1,16 @@
 # Javau — OpenJDK 25 fork
 
-Javau is based on OpenJDK 25.0.5.1. The default desktop/server mode keeps HotSpot's normal tiered JIT enabled. `-Xjavau` is an optional interpreter-only **runtime mode**; it disables compilation for that invocation, but does not remove compiler code from a server VM binary.
+Javau is based on OpenJDK 25.0.5.1. The default desktop/server mode and `-Xjavau` both keep HotSpot's normal tiered JIT enabled, with background compilation for sustained performance.
 
 ```bash
 # Normal desktop mode: HotSpot JIT is enabled by default
 java MyProgram
 
-# Interpreter-only mode (for testing or constrained experiments)
+# Javau performance mode: mixed interpreter + tiered JIT
 java -Xjavau MyProgram
+
+# Interpreter-only mode (for testing or constrained experiments)
+java -Xint MyProgram
 ```
 
 ## Javau string interpolation
@@ -23,7 +26,7 @@ The parser lowers this to ordinary Java string concatenation, so normal Java con
 
 ## Measuring execution modes
 
-A dependency-free microbenchmark compares a warmed arithmetic/method-call loop in the normal JIT mode and `-Xjavau`. It runs seven fresh processes per mode by default, uses a fixed heap, and reports the median and range; it also prints the VM, OS, CPU count, and JVM arguments. Run it with the same build under test:
+A dependency-free microbenchmark compares a warmed arithmetic/method-call loop in the normal JIT mode and `-Xint`. It runs seven fresh processes per mode by default, uses a fixed heap, and reports the median and range; it also prints the VM, OS, CPU count, and JVM arguments. Run it with the same build under test:
 
 ```bash
 JAVA="$PWD/build/linux-aarch64/jdk/bin/java" \

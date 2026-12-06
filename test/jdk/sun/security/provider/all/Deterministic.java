@@ -154,13 +154,6 @@ public class Deterministic {
         System.out.println(s.getProvider().getName()
                 + " " + s.getType() + "." + s.getAlgorithm());
         String keyAlg = SignatureUtil.extractKeyAlgFromDwithE(s.getAlgorithm());
-        // Later versions implement this in sun/security/util/SignatureUtil.java
-        if (keyAlg != null && keyAlg.endsWith("INP1363FORMAT")) {
-            keyAlg = keyAlg.substring(0, keyAlg.length() - 13);
-            if (keyAlg.equalsIgnoreCase("ECDSA")) {
-                keyAlg = "EC";
-            }
-        }
         if (keyAlg == null) {
             if (s.getAlgorithm().equals("HSS/LMS")) {
                 // We don't support HSS/LMS key generation and signing
@@ -212,6 +205,8 @@ public class Deterministic {
             case "EC" -> 256;
             case "EdDSA", "Ed25519", "XDH", "X25519" -> 255;
             case "Ed448", "X448" -> 448;
+            case "ML-KEM", "ML-KEM-768", "ML-KEM-512", "ML-KEM-1024",
+                 "ML-DSA", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87" -> -1;
             default -> throw new UnsupportedOperationException(alg);
         };
         g.initialize(size, new SeededSecureRandom(SEED + offset));

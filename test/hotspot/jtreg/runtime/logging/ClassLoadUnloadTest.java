@@ -116,5 +116,21 @@ public class ClassLoadUnloadTest {
         output = exec("-Xlog:class+loader+data=trace");
         checkFor(output, "[class,loader,data]", "create loader data");
 
+        //  -Xlog:class+load+cause
+        output = exec("-Xlog:class+load+cause");
+        checkAbsent(output,"[class,load,cause]");
+        checkFor(output,"class load cause logging will not produce output without LogClassLoadingCauseFor");
+
+        String x = ClassUnloadTestMain.class.getName();
+
+        output = exec("-Xlog:class+load+cause", "-XX:LogClassLoadingCauseFor=" + x);
+        checkFor(output,"[class,load,cause]", "Java stack when loading " + x + ":");
+
+        output = exec("-Xlog:class+load+cause+native", "-XX:LogClassLoadingCauseFor=" + x);
+        checkFor(output,"[class,load,cause,native]", "Native stack when loading " + x + ":");
+
+        output = exec("-Xlog:class+load+cause*", "-XX:LogClassLoadingCauseFor=" + x);
+        checkFor(output,"[class,load,cause] Java stack when loading " + x + ":");
+        checkFor(output,"[class,load,cause,native] Native stack when loading " + x + ":");
     }
 }

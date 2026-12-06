@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2014, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -25,7 +25,8 @@
  * @test
  * @bug 4981566 5028634 5094412 6304984 7025786 7025789 8001112 8028545
  * 8000961 8030610 8028546 8188870 8173382 8173382 8193290 8205619 8028563
- * 8245147 8245586 8257453 8286035
+ * 8245147 8245586 8257453 8286035 8306586 8320806 8306586 8319414 8330183
+ * 8342982 8356108
  * @summary Check interpretation of -target and -source options
  * @modules java.compiler
  *          jdk.compiler
@@ -71,9 +72,10 @@ public class Versions {
 
     public static final Set<String> VALID_SOURCES =
         Set.of("1.8", "1.9", "1.10", "11", "12", "13", "14",
-               "15", "16", "17", "18", "19", "20", "21");
+               "15", "16", "17", "18", "19", "20", "21", "22",
+               "23", "24", "25");
 
-    public static final String LATEST_MAJOR_VERSION = "65.0";
+    public static final String LATEST_MAJOR_VERSION = "69.0";
 
     static enum SourceTarget {
         EIGHT(true,      "52.0",  "8"),
@@ -90,6 +92,10 @@ public class Versions {
         NINETEEN(false,  "63.0", "19"),
         TWENTY(false,    "64.0", "20"),
         TWENTY_ONE(false,"65.0", "21"),
+        TWENTY_TWO(false,"66.0", "22"),
+        TWENTY_THREE(false,"67.0", "23"),
+        TWENTY_FOUR(false,"68.0", "24"),
+        TWENTY_FIVE(false,"69.0", "25"),
         ; // Reduce code churn when appending new constants
 
         private final boolean dotOne;
@@ -280,8 +286,8 @@ public class Versions {
      * the uncommon program that is accepted in one version of the
      * language and rejected in a later version.)
      *
-     * When version of the language get a new, non-preview feature, a
-     * new source example enum constant should be added.
+     * When a version of the language gets a new, non-preview feature,
+     * a new source example enum constant should be added.
      */
     enum SourceExample {
         BASE(7, "Base.java", "public class Base { }\n"),
@@ -383,6 +389,28 @@ public class Versions {
              }
              """),
 
+         SOURCE_22(22, "New22.java",
+             // New feature in 22: Unnamed Variables & Patterns
+             """
+             public class New22 {
+                 public static void main(String... args) {
+                     Object o = new Object(){};
+
+                     System.out.println(switch (o) {
+                                        case Integer _ -> "Hello world.";
+                                        default        -> o.toString();
+                                        });
+                 }
+             }
+             """),
+
+         SOURCE_25(25, "New25.java",
+             // New feature in 25: module import declarations
+             """
+             import module java.base;
+             public class New25 {
+             }
+             """),
             ; // Reduce code churn when appending new constants
 
         private int sourceLevel;

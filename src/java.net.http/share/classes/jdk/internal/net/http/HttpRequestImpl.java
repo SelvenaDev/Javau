@@ -26,13 +26,11 @@
 package jdk.internal.net.http;
 
 import java.io.IOException;
+import java.net.Authenticator;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.ProxySelector;
 import java.net.URI;
-import java.security.AccessControlContext;
-import java.security.AccessController;
-import java.security.PrivilegedAction;
 import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
@@ -43,10 +41,12 @@ import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.util.function.BiPredicate;
 
+import jdk.internal.net.http.common.Alpns;
 import jdk.internal.net.http.common.HttpHeadersBuilder;
 import jdk.internal.net.http.common.Utils;
 import jdk.internal.net.http.websocket.WebSocketRequest;
 
+import static java.net.Authenticator.RequestorType.SERVER;
 import static jdk.internal.net.http.common.Utils.ALLOWED_HEADERS;
 import static jdk.internal.net.http.common.Utils.ProxyHeaders;
 import static jdk.internal.net.http.common.Utils.copyProxy;
@@ -63,15 +63,13 @@ public class HttpRequestImpl extends HttpRequest implements WebSocketRequest {
     final boolean secure;
     final boolean expectContinue;
     private volatile boolean isWebSocket;
-    @SuppressWarnings("removal")
-    private volatile AccessControlContext acc;
     private final Duration timeout;  // may be null
     private final Optional<HttpClient.Version> version;
+    private volatile boolean userSetAuthorization;
+    private volatile boolean userSetProxyAuthorization;
 
     private static String userAgent() {
-        PrivilegedAction<String> pa = () -> System.getProperty("java.version");
-        @SuppressWarnings("removal")
-        String version = AccessController.doPrivileged(pa);
+        String version = System.getProperty("java.version");
         return "Java-http-client/" + version;
     }
 
@@ -198,7 +196,6 @@ public class HttpRequestImpl extends HttpRequest implements WebSocketRequest {
         this.expectContinue = other.expectContinue;
         this.secure = uri.getScheme().toLowerCase(Locale.US).equals("https");
         this.requestPublisher = mayHaveBody ? publisher(other) : null; // may be null
-        this.acc = other.acc;
         this.timeout = other.timeout;
         this.version = other.version();
         this.authority = null;
@@ -276,7 +273,6 @@ public class HttpRequestImpl extends HttpRequest implements WebSocketRequest {
         this.expectContinue = parent.expectContinue;
         this.secure = parent.secure;
         this.requestPublisher = parent.requestPublisher;
-        this.acc = parent.acc;
         this.timeout = parent.timeout;
         this.version = parent.version;
         this.authority = null;
@@ -296,7 +292,7 @@ public class HttpRequestImpl extends HttpRequest implements WebSocketRequest {
 
     void setH2Upgrade(Exchange<?> exchange) {
         systemHeadersBuilder.setHeader("Connection", "Upgrade, HTTP2-Settings");
-        systemHeadersBuilder.setHeader("Upgrade", "h2c");
+        systemHeadersBuilder.setHeader("Upgrade", Alpns.H2C);
         systemHeadersBuilder.setHeader("HTTP2-Settings", exchange.h2cSettingsStrings());
     }
 
@@ -351,6 +347,30 @@ public class HttpRequestImpl extends HttpRequest implements WebSocketRequest {
         return isWebSocket;
     }
 
+    /**
+     * These flags are set if the user set an Authorization or Proxy-Authorization header
+     * overriding headers produced by an Authenticator that was also set
+     *
+     * The values are checked in the AuthenticationFilter which tells the library
+     * to return whatever response received to the user instead of causing request
+     * to be resent, in case of error.
+     */
+    public void setUserSetAuthFlag(Authenticator.RequestorType type, boolean value) {
+        if (type == SERVER) {
+            userSetAuthorization = value;
+        } else {
+            userSetProxyAuthorization = value;
+        }
+    }
+
+    public boolean getUserSetAuthFlag(Authenticator.RequestorType type) {
+        if (type == SERVER) {
+            return userSetAuthorization;
+        } else {
+            return userSetProxyAuthorization;
+        }
+    }
+
     @Override
     public Optional<BodyPublisher> bodyPublisher() {
         return requestPublisher == null ? Optional.empty()
@@ -384,7 +404,6 @@ public class HttpRequestImpl extends HttpRequest implements WebSocketRequest {
         systemHeadersBuilder.setHeader(name, value);
     }
 
-    @SuppressWarnings("removal")
     InetSocketAddress getAddress() {
         URI uri = uri();
         if (uri == null) {
@@ -401,8 +420,7 @@ public class HttpRequestImpl extends HttpRequest implements WebSocketRequest {
         final String host = uri.getHost();
         final int port = p;
         if (proxy() == null) {
-            PrivilegedAction<InetSocketAddress> pa = () -> new InetSocketAddress(host, port);
-            return AccessController.doPrivileged(pa);
+            return new InetSocketAddress(host, port);
         } else {
             return InetSocketAddress.createUnresolved(host, port);
         }

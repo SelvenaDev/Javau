@@ -22,7 +22,7 @@
  */
 
 import java.nio.file.Path;
-import jdk.jpackage.internal.ApplicationLayout;
+import jdk.jpackage.test.ApplicationLayout;
 import jdk.jpackage.test.JPackageCommand;
 import jdk.jpackage.test.TKit;
 import jdk.jpackage.test.PackageTest;
@@ -52,17 +52,15 @@ import jdk.jpackage.test.Annotations.Parameter;
  * @test
  * @summary jpackage with --type pkg,dmg --app-image
  * @library /test/jdk/tools/jpackage/helpers
- * @library /test/lib
  * @library base
  * @key jpackagePlatformPackage
  * @build SigningBase
- * @build SigningCheck
- * @build jtreg.SkippedException
  * @build jdk.jpackage.test.*
  * @build SigningPackageTwoStepTest
- * @requires (os.family == "mac")
+ * @requires (jpackage.test.MacSignTests == "run")
  * @run main/othervm/timeout=720 -Xmx512m jdk.jpackage.test.Main
  *  --jpt-run=SigningPackageTwoStepTest
+ *  --jpt-before-run=SigningBase.verifySignTestEnvReady
  */
 public class SigningPackageTwoStepTest {
 
@@ -72,7 +70,7 @@ public class SigningPackageTwoStepTest {
         }
 
         Path outputBundle = cmd.outputBundle();
-        SigningBase.verifyPkgutil(outputBundle, SigningBase.DEFAULT_INDEX);
+        SigningBase.verifyPkgutil(outputBundle, true, SigningBase.DEFAULT_INDEX);
         SigningBase.verifySpctl(outputBundle, "install", SigningBase.DEFAULT_INDEX);
     }
 
@@ -100,21 +98,29 @@ public class SigningPackageTwoStepTest {
     }
 
     @Test
-    @Parameter("true")
-    @Parameter("false")
-    public static void test(boolean signAppImage) throws Exception {
-        SigningCheck.checkCertificates(0);
-
+    // (Signed, "signing-key or sign-identity"})
+    // Signed and signing-key
+    @Parameter({"true", "true"})
+    // Signed and signing-identity
+    @Parameter({"true", "false"})
+    // Unsigned
+    @Parameter({"false", "true"})
+    public static void test(boolean signAppImage, boolean signingKey) throws Exception {
         Path appimageOutput = TKit.createTempDirectory("appimage");
 
         JPackageCommand appImageCmd = JPackageCommand.helloAppImage()
                 .setArgumentValue("--dest", appimageOutput);
         if (signAppImage) {
             appImageCmd.addArguments("--mac-sign")
-                    .addArguments("--mac-signing-key-user-name",
-                            SigningBase.getDevName(0))
-                    .addArguments("--mac-signing-keychain",
-                            SigningBase.getKeyChain());
+                       .addArguments("--mac-signing-keychain",
+                                     SigningBase.getKeyChain());
+            if (signingKey) {
+                appImageCmd.addArguments("--mac-signing-key-user-name",
+                                SigningBase.getDevName(SigningBase.DEFAULT_INDEX));
+            } else {
+                appImageCmd.addArguments("--mac-app-image-sign-identity",
+                                SigningBase.getAppCert(SigningBase.DEFAULT_INDEX));
+            }
         }
 
         new PackageTest()
@@ -125,15 +131,31 @@ public class SigningPackageTwoStepTest {
                     cmd.removeArgumentWithValue("--input");
                     if (signAppImage) {
                         cmd.addArguments("--mac-sign",
-                                "--mac-signing-key-user-name",
-                                SigningBase.getDevName(0),
                                 "--mac-signing-keychain",
                                 SigningBase.getKeyChain());
+                        if (signingKey) {
+                            cmd.addArguments("--mac-signing-key-user-name",
+                                    SigningBase.getDevName(SigningBase.DEFAULT_INDEX));
+                        } else {
+                            cmd.addArguments("--mac-installer-sign-identity",
+                                    SigningBase.getInstallerCert(SigningBase.DEFAULT_INDEX));
+                        }
                     }
                 })
                 .forTypes(PackageType.MAC_PKG)
                 .addBundleVerifier(SigningPackageTwoStepTest::verifyPKG)
                 .forTypes(PackageType.MAC_DMG)
+                .addInitializer(cmd -> {
+                    if (signAppImage && !signingKey) {
+                        // jpackage throws expected error with
+                        // --mac-installer-sign-identity and DMG type
+                        cmd.removeArgumentWithValue("--mac-installer-sign-identity");
+                        // It will do nothing, but it signals test that app
+                        // image itself is signed for verification.
+                        cmd.addArguments("--mac-app-image-sign-identity",
+                                SigningBase.getAppCert(SigningBase.DEFAULT_INDEX));
+                    }
+                })
                 .addBundleVerifier(SigningPackageTwoStepTest::verifyDMG)
                 .addBundleVerifier(SigningPackageTwoStepTest::verifyAppImageInDMG)
                 .run();

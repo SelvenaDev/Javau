@@ -50,7 +50,7 @@ javax.crypto.interfaces.DHPublicKey, Serializable {
     private static final long serialVersionUID = 7647557958927458271L;
 
     // the public key
-    private BigInteger y;
+    private final BigInteger y;
 
     // the key bytes, without the algorithm information
     private byte[] key;
@@ -65,10 +65,10 @@ javax.crypto.interfaces.DHPublicKey, Serializable {
     private final BigInteger g;
 
     // the private-value length (optional)
-    private int l;
+    private final int l;
 
     // Note: this OID is used by DHPrivateKey as well.
-    static ObjectIdentifier DH_OID =
+    static final ObjectIdentifier DH_OID =
             ObjectIdentifier.of(KnownOIDs.DiffieHellman);
 
     private static class DHComponents {
@@ -304,19 +304,19 @@ javax.crypto.interfaces.DHPublicKey, Serializable {
      * Calculates a hash code value for the object.
      * Objects that are equal will also have the same hashcode.
      */
+    @Override
     public int hashCode() {
         return Objects.hash(y, p, g);
     }
 
+    @Override
     public boolean equals(Object obj) {
         if (this == obj) return true;
 
-        if (!(obj instanceof javax.crypto.interfaces.DHPublicKey)) {
+        if (!(obj instanceof javax.crypto.interfaces.DHPublicKey other)) {
             return false;
         }
 
-        javax.crypto.interfaces.DHPublicKey other =
-            (javax.crypto.interfaces.DHPublicKey) obj;
         DHParameterSpec otherParams = other.getParams();
         return ((this.y.compareTo(other.getY()) == 0) &&
                 (this.p.compareTo(otherParams.getP()) == 0) &&

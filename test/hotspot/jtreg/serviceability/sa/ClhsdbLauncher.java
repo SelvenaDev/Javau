@@ -156,6 +156,7 @@ public class ClhsdbLauncher {
         if (!ignoreExceptions) {
             // This will detect most SA failures, including during the attach.
             oa.shouldNotMatch("^sun.jvm.hotspot.debugger.DebuggerException:.*$");
+            oa.shouldNotMatch("sun.jvm.hotspot.utilities.AssertionFailure");
             // This will detect unexpected exceptions, like NPEs and asserts, that are caught
             // by sun.jvm.hotspot.CommandProcessor.
             oa.shouldNotMatch("^Error: .*$");

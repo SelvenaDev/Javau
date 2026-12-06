@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2022, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -22,7 +22,6 @@
  *
  */
 
-#include "precompiled.hpp"
 #include "runtime/atomic.hpp"
 #include "unittest.hpp"
 
@@ -60,9 +59,6 @@ TEST_VM(AtomicAddTest, int32) {
 }
 
 TEST_VM(AtomicAddTest, int64) {
-  // Check if 64-bit atomics are available on the machine.
-  if (!VM_Version::supports_cx8()) return;
-
   using Support = AtomicAddTestSupport<int64_t>;
   Support().test_add();
   Support().test_fetch_add();
@@ -109,9 +105,6 @@ TEST_VM(AtomicXchgTest, int32) {
 }
 
 TEST_VM(AtomicXchgTest, int64) {
-  // Check if 64-bit atomics are available on the machine.
-  if (!VM_Version::supports_cx8()) return;
-
   using Support = AtomicXchgTestSupport<int64_t>;
   Support().test();
 }
@@ -349,15 +342,9 @@ TEST_VM(AtomicBitopsTest, uint32) {
 }
 
 TEST_VM(AtomicBitopsTest, int64) {
-  // Check if 64-bit atomics are available on the machine.
-  if (!VM_Version::supports_cx8()) return;
-
   AtomicBitopsTestSupport<int64_t>()();
 }
 
 TEST_VM(AtomicBitopsTest, uint64) {
-  // Check if 64-bit atomics are available on the machine.
-  if (!VM_Version::supports_cx8()) return;
-
   AtomicBitopsTestSupport<uint64_t>()();
 }

@@ -7,14 +7,13 @@ on:
     paths:
       - 'ios/**'
       - 'src/hotspot/**'
-      - 'src/java.base/share/man/java.1'
+      - 'src/java.base/share/man/java.md'
       - '.github/workflows/build-ios.yml'
   push:
-    branches: [ main ]
     paths:
       - 'ios/**'
       - 'src/hotspot/**'
-      - 'src/java.base/share/man/java.1'
+      - 'src/java.base/share/man/java.md'
       - '.github/workflows/build-ios.yml'
 
 permissions:
@@ -31,14 +30,14 @@ jobs:
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          # macOS 14 provides the iOS Simulator and device SDKs used below.
+          # The selected macOS runner provides the iOS Simulator and device SDKs below.
           xcode-version: latest-stable
 
       - name: Install boot JDK for JNI headers
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '25'
 
       - name: Show Apple toolchain
         run: |
@@ -49,7 +48,7 @@ jobs:
       - name: Check XJavau option is present
         run: |
           grep -q -F -- 'match_option(option, "-Xjavau")' src/hotspot/share/runtime/arguments.cpp
-          grep -q -F -- '\f[V]-Xjavau\f[R]' src/java.base/share/man/java.1
+          grep -q -F -- '`-Xjavau`' src/java.base/share/man/java.md
 
       - name: Compile bridge for iOS Simulator arm64
         env:

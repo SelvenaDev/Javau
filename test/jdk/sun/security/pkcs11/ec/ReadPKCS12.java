@@ -28,9 +28,8 @@
  * @author Andreas Sterbenz
  * @library /test/lib ..
  * @key randomness
- * @modules jdk.crypto.cryptoki jdk.crypto.ec/sun.security.ec
+ * @modules jdk.crypto.cryptoki java.base/sun.security.ec
  * @run main/othervm ReadPKCS12
- * @run main/othervm -Djava.security.manager=allow ReadPKCS12 sm policy
  */
 
 import java.io.BufferedReader;
@@ -55,6 +54,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import jdk.test.lib.security.Providers;
+import jtreg.SkippedException;
 
 public class ReadPKCS12 extends PKCS11Test {
 
@@ -67,8 +67,7 @@ public class ReadPKCS12 extends PKCS11Test {
     @Override
     public void main(Provider p) throws Exception {
         if (p.getService("Signature", "SHA1withECDSA") == null) {
-            System.out.println("Provider does not support ECDSA, skipping...");
-            return;
+            throw new SkippedException("Provider does not support ECDSA");
         }
 
         /*

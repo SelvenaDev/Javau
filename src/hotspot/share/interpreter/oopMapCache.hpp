@@ -25,8 +25,9 @@
 #ifndef SHARE_INTERPRETER_OOPMAPCACHE_HPP
 #define SHARE_INTERPRETER_OOPMAPCACHE_HPP
 
-#include "oops/generateOopMap.hpp"
+#include "runtime/handles.hpp"
 #include "runtime/mutex.hpp"
+#include "utilities/globalDefinitions.hpp"
 
 // A Cache for storing (method, bci) -> oopMap.
 // The memory management system uses the cache when locating object
@@ -61,6 +62,7 @@ class OffsetClosure  {
   virtual void offset_do(int offset) = 0;
 };
 
+class Method;
 class OopMapCacheEntry;
 
 class InterpreterOopMap: ResourceObj {
@@ -82,27 +84,24 @@ class InterpreterOopMap: ResourceObj {
 
  private:
   Method*        _method;         // the method for which the mask is valid
-  unsigned short _bci;            // the bci    for which the mask is valid
   int            _mask_size;      // the mask size in bits (USHRT_MAX if invalid)
   int            _expression_stack_size; // the size of the expression stack in slots
+  unsigned short _bci;            // the bci    for which the mask is valid
 
  protected:
+  int            _num_oops;
   intptr_t       _bit_mask[N];    // the bit mask if
                                   // mask_size <= small_mask_limit,
                                   // ptr to bit mask otherwise
                                   // "protected" so that sub classes can
                                   // access it without using trickery in
                                   // method bit_mask().
-  int            _num_oops;
-#ifdef ASSERT
-  bool _resource_allocate_bit_mask;
-#endif
 
   // access methods
   Method*        method() const                  { return _method; }
   void           set_method(Method* v)           { _method = v; }
-  int            bci() const                     { return _bci; }
-  void           set_bci(int v)                  { _bci = v; }
+  unsigned short bci() const                     { return _bci; }
+  void           set_bci(unsigned short v)       { _bci = v; }
   int            mask_size() const               { return _mask_size; }
   void           set_mask_size(int v)            { _mask_size = v; }
   // Test bit mask size and return either the in-line bit mask or allocated

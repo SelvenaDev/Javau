@@ -79,7 +79,7 @@ public class RemovedFiles {
         // a false alarm. See https://bugs.openjdk.org/browse/JDK-8334261.
         var man = new Manifest();
         man.getMainAttributes().putValue("Manifest-Version", "1.0");
-        man.getEntries().computeIfAbsent("Hello", key -> new Attributes())
+        man.getEntries().computeIfAbsent("Hello", _ -> new Attributes())
                 .putValue("Foo", "Bar");
         JarUtils.createJarFile(Path.of("b.jar"),
                 man,

@@ -23,10 +23,6 @@
  * questions.
  */
 
-/**
- * FTP stream opener.
- */
-
 package sun.net.www.protocol.ftp;
 
 import java.io.IOException;
@@ -47,7 +43,6 @@ import java.net.ProxySelector;
 import java.util.List;
 import java.util.StringTokenizer;
 import java.security.Permission;
-import java.util.Properties;
 
 import sun.net.NetworkClient;
 import sun.net.util.IPAddressUtil;
@@ -58,7 +53,6 @@ import sun.net.www.protocol.http.HttpURLConnection;
 import sun.net.ftp.FtpClient;
 import sun.net.ftp.FtpProtocolException;
 import sun.net.www.ParseUtil;
-import sun.security.action.GetPropertyAction;
 
 import static sun.net.util.ProxyUtil.copyProxy;
 
@@ -86,7 +80,7 @@ public class FtpURLConnection extends URLConnection {
 
     // In case we have to use proxies, we use HttpURLConnection
     HttpURLConnection http = null;
-    private Proxy instProxy;
+    private final Proxy instProxy;
 
     InputStream is = null;
     OutputStream os = null;
@@ -232,13 +226,7 @@ public class FtpURLConnection extends URLConnection {
             /**
              * Do we have to use a proxy?
              */
-            @SuppressWarnings("removal")
-            ProxySelector sel = java.security.AccessController.doPrivileged(
-                    new java.security.PrivilegedAction<ProxySelector>() {
-                        public ProxySelector run() {
-                            return ProxySelector.getDefault();
-                        }
-                    });
+            ProxySelector sel = ProxySelector.getDefault();
             if (sel != null) {
                 URI uri = sun.net.www.ParseUtil.toURI(url);
                 final List<Proxy> proxies;
@@ -299,10 +287,8 @@ public class FtpURLConnection extends URLConnection {
 
         if (user == null) {
             user = "anonymous";
-            Properties props = GetPropertyAction.privilegedGetProperties();
-            String vers = props.getProperty("java.version");
-            password = props.getProperty("ftp.protocol.user",
-                    "Java" + vers + "@");
+            String vers = System.getProperty("java.version");
+            password = System.getProperty("ftp.protocol.user", "Java" + vers + "@");
         }
         try {
             ftp = FtpClient.create();
@@ -585,6 +571,8 @@ public class FtpURLConnection extends URLConnection {
      * @return  The {@code Permission} object.
      */
     @Override
+    @Deprecated(since = "25", forRemoval = true)
+    @SuppressWarnings("removal")
     public Permission getPermission() {
         if (permission == null) {
             int urlport = url.getPort();

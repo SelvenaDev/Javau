@@ -26,7 +26,7 @@
  * @bug 8284161 8287103
  * @summary Test ThredMXBean.findMonitorDeadlockedThreads with cycles of
  *   platform and virtual threads in deadlock
- * @modules java.base/java.lang:+open java.management
+ * @modules java.management jdk.management
  * @library /test/lib
  * @run main/othervm VirtualThreadDeadlocks PP
  * @run main/othervm VirtualThreadDeadlocks PV
@@ -36,7 +36,7 @@
 /**
  * @test id=no-vmcontinuations
  * @requires vm.continuations
- * @modules java.base/java.lang:+open java.management
+ * @modules java.management jdk.management
  * @library /test/lib
  * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:-VMContinuations VirtualThreadDeadlocks PP
  * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:-VMContinuations VirtualThreadDeadlocks PV
@@ -49,7 +49,7 @@ import java.util.Arrays;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
-import jdk.test.lib.thread.VThreadRunner;
+import jdk.test.lib.thread.VThreadRunner;   // ensureParallelism requires jdk.management
 
 public class VirtualThreadDeadlocks {
     private static final Object LOCK1 = new Object();

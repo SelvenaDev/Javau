@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1997, 2025, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 1997, 2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -36,7 +36,7 @@ import java.util.*;
 import java.util.jar.Attributes;
 import java.util.jar.Manifest;
 
-import sun.security.action.GetIntegerAction;
+import jdk.internal.util.ArraysSupport;
 import sun.security.jca.Providers;
 import sun.security.pkcs.PKCS7;
 import sun.security.pkcs.SignerInfo;
@@ -46,7 +46,12 @@ public class SignatureFileVerifier {
     /* Are we debugging ? */
     private static final Debug debug = Debug.getInstance("jar");
 
-    private final ArrayList<CodeSigner[]> signerCache;
+    private final List<CodeSigner[]> signerCache;
+
+    // The maximum size of the signerCache. This is for debug only
+    // and not intended to be adjusted by users.
+    private static int SIGNER_CACHE_SIZE
+            = Integer.getInteger("sun.security.util.jar.signer.cache.size", 5);
 
     private static final String ATTR_DIGEST =
         "-DIGEST-" + ManifestDigester.MF_MAIN_ATTRS.toUpperCase(Locale.ENGLISH);
@@ -87,8 +92,8 @@ public class SignatureFileVerifier {
     // the maximum allowed size in bytes for the signature-related files
     public static final int MAX_SIG_FILE_SIZE = initializeMaxSigFileSize();
 
-    // The maximum size of array to allocate. Some VMs reserve some header words in an array.
-    private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
+    // The maximum size of array to allocate
+    private static final int MAX_ARRAY_SIZE = ArraysSupport.SOFT_MAX_ARRAY_LENGTH;
 
     /**
      * Create the named SignatureFileVerifier.
@@ -97,7 +102,7 @@ public class SignatureFileVerifier {
      *
      * @param rawBytes the raw bytes of the signature block file
      */
-    public SignatureFileVerifier(ArrayList<CodeSigner[]> signerCache,
+    public SignatureFileVerifier(List<CodeSigner[]> signerCache,
                                  ManifestDigester md,
                                  String name,
                                  byte[] rawBytes)
@@ -184,21 +189,20 @@ public class SignatureFileVerifier {
     /**
      * Returns the signed JAR block file extension for a key.
      *
+     * Returns "DSA" for unknown algorithms. This is safe because the
+     * signature verification process does not require the extension to
+     * match the key algorithm as long as it is "RSA", "DSA", or "EC."
+     *
      * @param key the key used to sign the JAR file
      * @return the extension
      * @see #isBlockOrSF(String)
      */
     public static String getBlockExtension(PrivateKey key) {
-        String keyAlgorithm = key.getAlgorithm().toUpperCase(Locale.ENGLISH);
-        if (keyAlgorithm.equals("RSASSA-PSS")) {
-            return "RSA";
-        } else if (keyAlgorithm.equals("EDDSA")
-                || keyAlgorithm.equals("ED25519")
-                || keyAlgorithm.equals("ED448")) {
-            return "EC";
-        } else {
-            return keyAlgorithm;
-        }
+        return switch (key.getAlgorithm().toUpperCase(Locale.ENGLISH)) {
+            case "RSA", "RSASSA-PSS" -> "RSA";
+            case "EC", "EDDSA", "ED25519", "ED448" -> "EC";
+            default -> "DSA";
+        };
     }
 
     /**
@@ -283,7 +287,6 @@ public class SignatureFileVerifier {
         } finally {
             Providers.stopJarVerification(obj);
         }
-
     }
 
     private void processImpl(Hashtable<String, CodeSigner[]> signers,
@@ -851,6 +854,9 @@ public class SignatureFileVerifier {
                 newSigners.length);
         }
         signerCache.add(cachedSigners);
+        if (signerCache.size() > SIGNER_CACHE_SIZE) {
+            signerCache.remove(0);
+        }
         signers.put(name, cachedSigners);
     }
 
@@ -860,8 +866,7 @@ public class SignatureFileVerifier {
          * the maximum allowed number of bytes for the signature-related files
          * in a JAR file.
          */
-        int tmp = GetIntegerAction.privilegedGetProperty(
-                "jdk.jar.maxSignatureFileSize", 16000000);
+        int tmp = Integer.getInteger("jdk.jar.maxSignatureFileSize", 16000000);
         if (tmp < 0 || tmp > MAX_ARRAY_SIZE) {
             if (debug != null) {
                 debug.println("The default signature file size of 16000000 bytes " +

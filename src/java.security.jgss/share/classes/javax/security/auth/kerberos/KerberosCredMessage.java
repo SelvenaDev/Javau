@@ -144,16 +144,14 @@ public final class KerberosCredMessage implements Destroyable {
     }
 
     /**
-     * Returns a hash code for this {@code KerberosCredMessage}.
-     *
-     * @return a hash code for this {@code KerberosCredMessage}.
+     * {@return a hash code for this {@code KerberosCredMessage}}
      */
     @Override
     public int hashCode() {
         if (isDestroyed()) {
             return -1;
         } else {
-            return Objects.hash(sender, recipient, Arrays.hashCode(message));
+            return Arrays.deepHashCode(new Object[]{sender, recipient, message});
         }
     }
 

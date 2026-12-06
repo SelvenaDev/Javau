@@ -47,24 +47,26 @@ import jdk.jpackage.test.AdditionalLauncher;
  * @test
  * @summary jpackage with --type app-image --app-image "appImage" --mac-sign
  * @library /test/jdk/tools/jpackage/helpers
- * @library /test/lib
  * @library base
  * @build SigningBase
- * @build SigningCheck
- * @build jtreg.SkippedException
  * @build jdk.jpackage.test.*
  * @build SigningAppImageTwoStepsTest
- * @requires (os.family == "mac")
- * @run main/othervm/timeout=360 -Xmx512m jdk.jpackage.test.Main
+ * @requires (jpackage.test.MacSignTests == "run")
+ * @run main/othervm/timeout=720 -Xmx512m jdk.jpackage.test.Main
  *  --jpt-run=SigningAppImageTwoStepsTest
+ *  --jpt-before-run=SigningBase.verifySignTestEnvReady
  */
 public class SigningAppImageTwoStepsTest {
 
     @Test
-    @Parameter("true")
-    @Parameter("false")
-    public void test(boolean signAppImage) throws Exception {
-        SigningCheck.checkCertificates(SigningBase.DEFAULT_INDEX);
+    // ({"sign or not", "signing-key or sign-identity"})
+    // Sign and signing-key
+    @Parameter({"true", "true"})
+    // Sign and sign-identity
+    @Parameter({"true", "false"})
+    // Unsigned
+    @Parameter({"false", "true"})
+    public void test(boolean signAppImage, boolean signingKey) throws Exception {
 
         Path appimageOutput = TKit.createTempDirectory("appimage");
 
@@ -75,10 +77,15 @@ public class SigningAppImageTwoStepsTest {
                 .setArgumentValue("--dest", appimageOutput);
         if (signAppImage) {
             appImageCmd.addArguments("--mac-sign",
-                    "--mac-signing-key-user-name",
-                    SigningBase.getDevName(SigningBase.DEFAULT_INDEX),
                     "--mac-signing-keychain",
                     SigningBase.getKeyChain());
+            if (signingKey) {
+                appImageCmd.addArguments("--mac-signing-key-user-name",
+                    SigningBase.getDevName(SigningBase.DEFAULT_INDEX));
+            } else {
+                appImageCmd.addArguments("--mac-app-image-sign-identity",
+                    SigningBase.getAppCert(SigningBase.DEFAULT_INDEX));
+            }
         }
 
         // Add addtional launcher
@@ -96,9 +103,14 @@ public class SigningAppImageTwoStepsTest {
         cmd.setPackageType(PackageType.IMAGE)
             .addArguments("--app-image", appImageCmd.outputBundle().toAbsolutePath())
             .addArguments("--mac-sign")
-            .addArguments("--mac-signing-key-user-name",
-                SigningBase.getDevName(SigningBase.DEFAULT_INDEX))
             .addArguments("--mac-signing-keychain", SigningBase.getKeyChain());
+        if (signingKey) {
+            cmd.addArguments("--mac-signing-key-user-name",
+                SigningBase.getDevName(SigningBase.DEFAULT_INDEX));
+        } else {
+            cmd.addArguments("--mac-app-image-sign-identity",
+                SigningBase.getAppCert(SigningBase.DEFAULT_INDEX));
+        }
         cmd.executeAndAssertImageCreated();
 
         // Should be signed app image

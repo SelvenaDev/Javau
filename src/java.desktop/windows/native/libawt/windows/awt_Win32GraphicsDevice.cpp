@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 1999, 2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -37,8 +37,8 @@
  * array index.
  */
 
+#include <cmath> // ceil()
 #include <awt.h>
-#include <sun_awt_Win32GraphicsDevice.h>
 #include "awt_Canvas.h"
 #include "awt_Win32GraphicsDevice.h"
 #include "awt_Window.h"
@@ -46,7 +46,6 @@
 #include "java_awt_color_ColorSpace.h"
 #include "sun_awt_Win32GraphicsDevice.h"
 #include "java_awt_image_DataBuffer.h"
-#include "dither.h"
 #include "img_util_md.h"
 #include "Devices.h"
 #include "systemScale.h"
@@ -613,13 +612,52 @@ void AwtWin32GraphicsDevice::Release()
 }
 
 /**
- * Links this native object with its java Win32GraphicsDevice.
- * Need this link because the colorModel of the java device
- * may be updated from native code.
+ * Links this native object with its java Win32GraphicsDevice peer.
+ *
+ * The link is needed for upcalls to the java peer, such as invalidate()
+ * and dynamic color model updates.
+ *
+ * Passing NULL intentionally clears the link.
+ * Clearing it here prevents stale peer links and releases
+ * the old JNI weak global ref.
+ *
+ * During display changes, the native device array is recreated,
+ * changed or removed devices invalidate their java peers.
+ * Unchanged monitors transfer the existing weak ref to
+ * the new native device by TransferJavaDevice().
  */
 void AwtWin32GraphicsDevice::SetJavaDevice(JNIEnv *env, jobject objPtr)
 {
-    javaDevice = env->NewWeakGlobalRef(objPtr);
+    jobject newJavaDevice = NULL;
+    if (objPtr != NULL) {
+        newJavaDevice = env->NewWeakGlobalRef(objPtr);
+        if (newJavaDevice == NULL) {
+            return;
+        }
+    }
+
+    if (javaDevice != NULL) {
+        env->DeleteWeakGlobalRef(javaDevice);
+    }
+    javaDevice = newJavaDevice;
+}
+
+/**
+ * Transfers the java Win32GraphicsDevice's link from a native device that is
+ * being replaced by a new native device for the same monitor.
+ */
+void AwtWin32GraphicsDevice::TransferJavaDevice(JNIEnv *env,
+                                                AwtWin32GraphicsDevice *device)
+{
+    if (device == NULL || device == this || device->javaDevice == NULL) {
+        return;
+    }
+
+    if (javaDevice != NULL) {
+        env->DeleteWeakGlobalRef(javaDevice);
+    }
+    javaDevice = device->javaDevice;
+    device->javaDevice = NULL;
 }
 
 /**
@@ -713,16 +751,6 @@ float AwtWin32GraphicsDevice::GetScaleY()
     return scaleY;
 }
 
-/**
- * Disables offscreen acceleration for this device.  This
- * sets a flag in the java object that is used to determine
- * whether offscreen surfaces can be created on the device.
- */
-void AwtWin32GraphicsDevice::DisableOffscreenAcceleration()
-{
-    // REMIND: noop for now
-}
-
 void AwtWin32GraphicsDevice::DisableScaleAutoRefresh()
 {
     disableScaleAutoRefresh = TRUE;
@@ -736,7 +764,6 @@ void AwtWin32GraphicsDevice::DisableScaleAutoRefresh()
 void AwtWin32GraphicsDevice::Invalidate(JNIEnv *env)
 {
     int defIndex = AwtWin32GraphicsDevice::GetDefaultDeviceIndex();
-    DisableOffscreenAcceleration();
     jobject javaDevice = GetJavaDevice();
     if (!JNU_IsNull(env, javaDevice)) {
         JNU_CallMethodByName(env, NULL, javaDevice, "invalidate",
@@ -800,22 +827,6 @@ void AwtWin32GraphicsDevice::ResetAllDesktopScales()
     int devicesNum = devices->GetNumDevices();
     for (int deviceIndex = 0; deviceIndex < devicesNum; deviceIndex++) {
         devices->GetDevice(deviceIndex)->InitDesktopScales();
-    }
-}
-
-void AwtWin32GraphicsDevice::DisableOffscreenAccelerationForDevice(
-    HMONITOR hMonitor)
-{
-    Devices::InstanceAccess devices;
-    if (hMonitor == NULL) {
-        devices->GetDevice(0)->DisableOffscreenAcceleration();
-    } else {
-        int devicesNum = devices->GetNumDevices();
-        for (int i = 0; i < devicesNum; ++i) {
-            if (devices->GetDevice(i)->GetMonitor() == hMonitor) {
-                devices->GetDevice(i)->DisableOffscreenAcceleration();
-            }
-        }
     }
 }
 
@@ -901,7 +912,7 @@ BOOL AwtWin32GraphicsDevice::AreSameMonitors(HMONITOR mon1, HMONITOR mon2) {
     {
         if (::EqualRect(&mi1.rcMonitor, &mi2.rcMonitor) &&
             ::EqualRect(&mi1.rcWork, &mi2.rcWork) &&
-            (mi1.dwFlags  == mi1.dwFlags))
+            (mi1.dwFlags == mi2.dwFlags))
         {
 
             J2dTraceLn(J2D_TRACE_VERBOSE, "  the monitors are the same");
@@ -1426,7 +1437,10 @@ JNIEXPORT void JNICALL
     (JNIEnv *env, jobject thisPtr, jint screen)
 {
     Devices::InstanceAccess devices;
-    devices->GetDevice(screen)->SetJavaDevice(env, thisPtr);
+    AwtWin32GraphicsDevice *device = devices.Device(screen, FALSE);
+    if (device != NULL) {
+        device->SetJavaDevice(env, thisPtr);
+    }
 }
 
 /*
@@ -1439,9 +1453,8 @@ JNIEXPORT void JNICALL
     (JNIEnv *env, jobject thisPtr, jint screen, jfloat scaleX, jfloat scaleY)
 {
     Devices::InstanceAccess devices;
-    AwtWin32GraphicsDevice *device = devices->GetDevice(screen);
-
-    if (device != NULL ) {
+    AwtWin32GraphicsDevice *device = devices.Device(screen, FALSE);
+    if (device != NULL) {
         device->DisableScaleAutoRefresh();
         device->SetScale(scaleX, scaleY);
     }
@@ -1457,8 +1470,8 @@ JNIEXPORT jfloat JNICALL
     (JNIEnv *env, jobject thisPtr, jint screen)
 {
     Devices::InstanceAccess devices;
-    AwtWin32GraphicsDevice *device = devices->GetDevice(screen);
-    return (device == NULL) ? 1 : device->GetScaleX();
+    AwtWin32GraphicsDevice *device = devices.Device(screen, FALSE);
+    return device == NULL ? 1 : device->GetScaleX();
 }
 
 /*
@@ -1471,8 +1484,8 @@ JNIEXPORT jfloat JNICALL
     (JNIEnv *env, jobject thisPtr, jint screen)
 {
     Devices::InstanceAccess devices;
-    AwtWin32GraphicsDevice *device = devices->GetDevice(screen);
-    return (device == NULL) ? 1 : device->GetScaleY();
+    AwtWin32GraphicsDevice *device = devices.Device(screen, FALSE);
+    return device == NULL ? 1 : device->GetScaleY();
 }
 
 /*
@@ -1485,8 +1498,7 @@ Java_sun_awt_Win32GraphicsDevice_initNativeScale
 (JNIEnv *env, jobject thisPtr, jint screen)
 {
     Devices::InstanceAccess devices;
-    AwtWin32GraphicsDevice *device = devices->GetDevice(screen);
-
+    AwtWin32GraphicsDevice *device = devices.Device(screen, FALSE);
     if (device != NULL) {
         device->InitDesktopScales();
     }

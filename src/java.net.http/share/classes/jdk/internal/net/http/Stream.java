@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2015, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2015, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -172,6 +172,9 @@ class Stream<T> extends ExchangeImpl<T> {
     private final WindowController windowController;
     private final WindowUpdateSender streamWindowUpdater;
 
+    // Only accessed in all method calls from incoming(), no need for volatile
+    private boolean endStreamSeen;
+
     @Override
     HttpConnection connection() {
         return connection.connection;
@@ -188,6 +191,8 @@ class Stream<T> extends ExchangeImpl<T> {
         inputQLock.lock();
         try {
             if (subscriber == null) {
+                // pendingResponseSubscriber will be null until response headers have been received and
+                // readBodyAsync is called.
                 subscriber = responseSubscriber = pendingResponseSubscriber;
                 if (subscriber == null) {
                     // can't process anything yet
@@ -200,7 +205,13 @@ class Stream<T> extends ExchangeImpl<T> {
                 Http2Frame frame = inputQ.peek();
                 if (frame instanceof ResetFrame rf) {
                     inputQ.remove();
-                    handleReset(rf, subscriber);
+                    if (endStreamReceived() && rf.getErrorCode() == ResetFrame.NO_ERROR) {
+                        // If END_STREAM is already received, complete the requestBodyCF successfully
+                        // and stop sending any request data.
+                        requestBodyCF.complete(null);
+                    } else {
+                        handleReset(rf, subscriber);
+                    }
                     return;
                 }
                 DataFrame df = (DataFrame) frame;
@@ -215,7 +226,6 @@ class Stream<T> extends ExchangeImpl<T> {
                     connection.releaseUnconsumed(df); // must update connection window
                     Log.logTrace("responseSubscriber.onComplete");
                     if (debug.on()) debug.log("incoming: onComplete");
-                    sched.stop();
                     connection.decrementStreamsCount(streamid);
                     subscriber.onComplete();
                     onCompleteCalled = true;
@@ -238,7 +248,6 @@ class Stream<T> extends ExchangeImpl<T> {
                     if (consumed(df)) {
                         Log.logTrace("responseSubscriber.onComplete");
                         if (debug.on()) debug.log("incoming: onComplete");
-                        sched.stop();
                         connection.decrementStreamsCount(streamid);
                         subscriber.onComplete();
                         onCompleteCalled = true;
@@ -552,10 +561,12 @@ class Stream<T> extends ExchangeImpl<T> {
                 handleResponse(hf);
             }
             if (hf.getFlag(HeaderFrame.END_STREAM)) {
+                endStreamSeen = true;
                 if (debug.on()) debug.log("handling END_STREAM: %d", streamid);
                 receiveDataFrame(new DataFrame(streamid, DataFrame.END_STREAM, List.of()));
             }
         } else if (frame instanceof DataFrame df) {
+            if (df.getFlag(DataFrame.END_STREAM)) endStreamSeen = true;
             if (cancelled) {
                 if (debug.on()) {
                     debug.log("request cancelled or stream closed: dropping data frame");
@@ -651,7 +662,8 @@ class Stream<T> extends ExchangeImpl<T> {
             responseHeaders.firstValueAsLong("content-length");
 
             if (Log.headers()) {
-                StringBuilder sb = new StringBuilder("RESPONSE HEADERS:\n");
+                StringBuilder sb = new StringBuilder("RESPONSE HEADERS (streamid=%s):\n".formatted(streamid));
+                sb.append("  %s %s %s\n".formatted(request.method(), request.uri(), responseCode));
                 Log.dumpHeaders(sb, "    ", responseHeaders);
                 Log.logHeaders(sb.toString());
             }
@@ -662,7 +674,7 @@ class Stream<T> extends ExchangeImpl<T> {
             completeResponse(response);
         } else {
             if (Log.headers()) {
-                StringBuilder sb = new StringBuilder("TRAILING HEADERS:\n");
+                StringBuilder sb = new StringBuilder("TRAILING HEADERS (streamid=%s):\n".formatted(streamid));
                 Log.dumpHeaders(sb, "    ", responseHeaders);
                 Log.logHeaders(sb.toString());
             }
@@ -682,46 +694,53 @@ class Stream<T> extends ExchangeImpl<T> {
 
     void incoming_reset(ResetFrame frame) {
         Log.logTrace("Received RST_STREAM on stream {0}", streamid);
-        if (endStreamReceived()) {
+        // responseSubscriber will be null if readBodyAsync has not yet been called
+        Flow.Subscriber<?> subscriber = responseSubscriber;
+        if (subscriber == null) subscriber = pendingResponseSubscriber;
+        // See RFC 9113 sec 5.1 Figure 2, life-cycle of a stream
+        if (endStreamReceived() && requestBodyCF.isDone()) {
+            // Stream is in a half closed or fully closed state, the RST_STREAM is ignored and logged.
             Log.logTrace("Ignoring RST_STREAM frame received on remotely closed stream {0}", streamid);
         } else if (closed) {
+            // Stream is in a fully closed state, the RST_STREAM is ignored and logged.
             Log.logTrace("Ignoring RST_STREAM frame received on closed stream {0}", streamid);
+        } else if (subscriber == null && !endStreamSeen) {
+            // subscriber is null and the reader has not seen an END_STREAM flag, handle reset immediately
+            handleReset(frame, null);
+        } else if (!requestBodyCF.isDone()) {
+            // Not done sending the body, complete exceptionally or normally based on RST_STREAM error code
+            incompleteRequestBodyReset(frame, subscriber);
+        } else if (response == null || !finalResponseCodeReceived) {
+            // Complete response has not been received, handle reset immediately
+            handleReset(frame, null);
         } else {
-            Flow.Subscriber<?> subscriber =
-                    responseSubscriber == null ? pendingResponseSubscriber : responseSubscriber;
-            if (!requestBodyCF.isDone()) {
-                // If a RST_STREAM is received, complete the requestBody. This will allow the
-                // response to be read before the Reset is handled in the case where the client's
-                // input stream is partially consumed or not consumed at all by the server.
-                if (frame.getErrorCode() != ResetFrame.NO_ERROR) {
-                    if (debug.on()) {
-                        debug.log("completing requestBodyCF exceptionally due to received" +
-                                " RESET(%s) (stream=%s)", frame.getErrorCode(), streamid);
-                    }
-                    requestBodyCF.completeExceptionally(new IOException("RST_STREAM received"));
-                } else {
-                    if (debug.on()) {
-                        debug.log("completing requestBodyCF normally due to received" +
-                                " RESET(NO_ERROR) (stream=%s)", streamid);
-                    }
-                    requestBodyCF.complete(null);
-                }
+            // Put ResetFrame into inputQ. Any frames already in the queue will be processed before the ResetFrame.
+            receiveResetFrame(frame);
+            Log.logTrace("RST_STREAM pushed in queue for stream {0}", streamid);
+        }
+    }
+
+    void incompleteRequestBodyReset(ResetFrame frame, Flow.Subscriber<?> subscriber) {
+        if (frame.getErrorCode() != ResetFrame.NO_ERROR) {
+            if (debug.on()) {
+                debug.log("completing requestBodyCF exceptionally due to received" +
+                        " RESET(%s) (stream=%s)", frame.getErrorCode(), streamid);
             }
-            if ((response == null || !finalResponseCodeReceived) && subscriber == null) {
-                // we haven't received the headers yet, and won't receive any!
-                // handle reset now.
-                handleReset(frame, null);
+            var exception = new IOException("RST_STREAM received " +
+                    ResetFrame.stringForCode(frame.getErrorCode()));
+            requestBodyCF.completeExceptionally(exception);
+            cancelImpl(exception, frame.getErrorCode());
+        } else {
+            if (debug.on()) {
+                debug.log("completing requestBodyCF normally due to received" +
+                        " RESET(NO_ERROR) (stream=%s)", streamid);
+            }
+            if (!endStreamSeen || !finalResponseCodeReceived) {
+                // If no END_STREAM flag seen or the final response code has not been received, any RST_STREAM
+                // should be handled here immediately
+                handleReset(frame, subscriber);
             } else {
-                // put it in the input queue in order to read all
-                // pending data frames first. Indeed, a server may send
-                // RST_STREAM after sending END_STREAM, in which case we should
-                // ignore it. However, we won't know if we have received END_STREAM
-                // or not until all pending data frames are read.
-                receiveResetFrame(frame);
-                // RST_STREAM was pushed to the queue. It will be handled by
-                // asyncReceive after all pending data frames have been
-                // processed.
-                Log.logTrace("RST_STREAM pushed in queue for stream {0}", streamid);
+                requestBodyCF.complete(null);
             }
         }
     }
@@ -877,7 +896,8 @@ class Stream<T> extends ExchangeImpl<T> {
         HttpHeaders sysh = filterHeaders(h.build());
         HttpHeaders userh = filterHeaders(request.getUserHeaders());
         // Filter context restricted from userHeaders
-        userh = HttpHeaders.of(userh.map(), Utils.CONTEXT_RESTRICTED(client()));
+        userh = HttpHeaders.of(userh.map(), Utils.ACCEPT_ALL);
+        Utils.setUserAuthFlags(request, userh);
 
         // Don't override Cookie values that have been set by the CookieHandler.
         final HttpHeaders uh = userh;
@@ -1299,11 +1319,17 @@ class Stream<T> extends ExchangeImpl<T> {
         try {
             if (!response_cfs.isEmpty()) {
                 // This CompletableFuture was created by completeResponse().
-                // it will be already completed.
-                cf = response_cfs.remove(0);
+                // it will be already completed, unless the expect continue
+                // timeout fired
+                cf = response_cfs.get(0);
+                if (cf.isDone()) {
+                    cf = response_cfs.remove(0);
+                }
+
                 // if we find a cf here it should be already completed.
                 // finding a non completed cf should not happen. just assert it.
-                assert cf.isDone() : "Removing uncompleted response: could cause code to hang!";
+                assert cf.isDone() || request.expectContinue && expectTimeoutRaised()
+                        : "Removing uncompleted response: could cause code to hang!";
             } else {
                 // getResponseAsync() is called first. Create a CompletableFuture
                 // that will be completed by completeResponse() when
@@ -1338,12 +1364,20 @@ class Stream<T> extends ExchangeImpl<T> {
             int cfs_len = response_cfs.size();
             for (int i=0; i<cfs_len; i++) {
                 cf = response_cfs.get(i);
-                if (!cf.isDone()) {
+                if (!cf.isDone() && !expectTimeoutRaised()) {
                     Log.logTrace("Completing response (streamid={0}): {1}",
                                  streamid, cf);
                     if (debug.on())
                         debug.log("Completing responseCF(%d) with response headers", i);
                     response_cfs.remove(cf);
+                    cf.complete(resp);
+                    return;
+                } else if (expectTimeoutRaised()) {
+                    Log.logTrace("Completing response (streamid={0}): {1}",
+                            streamid, cf);
+                    if (debug.on())
+                        debug.log("Completing responseCF(%d) with response headers", i);
+                    // The Request will be removed in getResponseAsync()
                     cf.complete(resp);
                     return;
                 } // else we found the previous response: just leave it alone.
@@ -1515,14 +1549,21 @@ class Stream<T> extends ExchangeImpl<T> {
         }
 
         if (closing) { // true if the stream has not been closed yet
-            if (responseSubscriber != null || pendingResponseSubscriber != null) {
+            var subscriber = this.responseSubscriber;
+            if (subscriber == null) subscriber = this.pendingResponseSubscriber;
+            if (subscriber != null) {
                 if (debug.on())
                     debug.log("stream %s closing due to %s", streamid, (Object)errorRef.get());
                 sched.runOrSchedule();
+                if (subscriber instanceof Http2StreamResponseSubscriber<?> rs) {
+                    // make sure the subscriber is stopped.
+                    if (debug.on()) debug.log("closing response subscriber stream %s", streamid);
+                    rs.complete(errorRef.get());
+                }
             } else {
                 if (debug.on())
                     debug.log("stream %s closing due to %s before subscriber registered",
-                        streamid, (Object)errorRef.get());
+                            streamid, (Object)errorRef.get());
             }
         } else {
             if (debug.on()) {
@@ -1730,8 +1771,8 @@ class Stream<T> extends ExchangeImpl<T> {
                 responseHeaders.firstValueAsLong("content-length");
 
                 if (Log.headers()) {
-                    StringBuilder sb = new StringBuilder("RESPONSE HEADERS");
-                    sb.append(" (streamid=").append(streamid).append("):\n");
+                    StringBuilder sb = new StringBuilder("RESPONSE HEADERS (streamid=%s):\n".formatted(streamid));
+                    sb.append("  %s %s %s\n".formatted(request.method(), request.uri(), responseCode));
                     Log.dumpHeaders(sb, "    ", responseHeaders);
                     Log.logHeaders(sb.toString());
                 }
@@ -1742,8 +1783,8 @@ class Stream<T> extends ExchangeImpl<T> {
                 completeResponse(response);
             } else {
                 if (Log.headers()) {
-                    StringBuilder sb = new StringBuilder("TRAILING HEADERS");
-                    sb.append(" (streamid=").append(streamid).append("):\n");
+                    StringBuilder sb = new StringBuilder("TRAILING HEADERS (streamid=%s):\n".formatted(streamid));
+                    sb.append("  %s %s %s\n".formatted(request.method(), request.uri(), responseCode));
                     Log.dumpHeaders(sb, "    ", responseHeaders);
                     Log.logHeaders(sb.toString());
                 }
@@ -1831,7 +1872,12 @@ class Stream<T> extends ExchangeImpl<T> {
         }
     }
 
-    private class HeadersConsumer extends ValidatingHeadersConsumer implements DecodingCallback {
+    private final class HeadersConsumer extends ValidatingHeadersConsumer
+            implements DecodingCallback {
+
+        private HeadersConsumer() {
+            super(Context.RESPONSE);
+        }
 
         boolean maxHeaderListSizeReached;
 
@@ -1911,9 +1957,10 @@ class Stream<T> extends ExchangeImpl<T> {
     private static final VarHandle DEREGISTERED;
     static {
         try {
-            STREAM_STATE = MethodHandles.lookup()
+            MethodHandles.Lookup lookup = MethodHandles.lookup();
+            STREAM_STATE = lookup
                     .findVarHandle(Stream.class, "streamState", int.class);
-            DEREGISTERED = MethodHandles.lookup()
+            DEREGISTERED = lookup
                     .findVarHandle(Stream.class, "deRegistered", boolean.class);
         } catch (Exception x) {
             throw new ExceptionInInitializerError(x);

@@ -1,5 +1,4 @@
 /*
- * Copyright (c) 2023, Red Hat, Inc.
  * Copyright (c) 2024 Alibaba Group Holding Limited. All Rights Reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
@@ -21,7 +20,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-#include "jni.h"
+#include "export.h"
 #include <stdbool.h>
 #if defined(__linux__)
 #include <stdio.h>
@@ -96,9 +95,8 @@ typedef int statx_func(int dirfd, const char *restrict pathname, int flags,
 static statx_func* my_statx_func = NULL;
 #endif  //#defined(__linux__)
 
-// static native boolean linuxIsCreationTimeSupported()
-JNIEXPORT jboolean JNICALL
-Java_CreationTimeHelper_linuxIsCreationTimeSupported(JNIEnv *env, jclass cls, jstring file) {
+// static boolean linuxIsCreationTimeSupported(char* file)
+EXPORT bool linuxIsCreationTimeSupported(char* file) {
 #if defined(__linux__)
     struct my_statx stx = {0};
     int ret, atflag = AT_SYMLINK_NOFOLLOW;
@@ -111,32 +109,21 @@ Java_CreationTimeHelper_linuxIsCreationTimeSupported(JNIEnv *env, jclass cls, js
 
     if (file == NULL) {
         printf("input file error!\n");
-        return JNI_FALSE;
-    }
-    const char *utfChars = (*env)->GetStringUTFChars(env, file, NULL);
-    if (utfChars == NULL) {
-        printf("jstring convert to char array error!\n");
-        return JNI_FALSE;
+        return false;
     }
 
-    ret = my_statx_func(AT_FDCWD, utfChars, atflag, mask, &stx);
-
-    if (file != NULL && utfChars != NULL) {
-        (*env)->ReleaseStringUTFChars(env, file, utfChars);
-    }
-
+    ret = my_statx_func(AT_FDCWD, file, atflag, mask, &stx);
     if (ret != 0) {
-        return JNI_FALSE;
+        return false;
     }
-
     // On some systems where statx is available but birth time might still not
     // be supported as it's file system specific. The only reliable way to
     // check for supported or not is looking at the filled in STATX_BTIME bit
     // in the returned statx buffer mask.
     if ((stx.stx_mask & STATX_BTIME) != 0)
-        return JNI_TRUE;
-    return JNI_FALSE;
+        return true;
+    return false;
 #else
-    return JNI_FALSE;
+    return false;
 #endif
 }

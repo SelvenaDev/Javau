@@ -46,6 +46,9 @@ public class ExecTerminalProvider implements TerminalProvider {
     }
 
     public Pty current(SystemStream systemStream) throws IOException {
+        if (!isSystemStream(systemStream)) {
+            throw new IOException("Not a system stream: " + systemStream);
+        }
         return ExecPty.current(this, systemStream);
     }
 
@@ -170,14 +173,14 @@ public class ExecTerminalProvider implements TerminalProvider {
         return null;
     }
 
-//    @Override
-//    public int systemStreamWidth(SystemStream stream) {
-//        try (ExecPty pty = new ExecPty(this, stream, null)) {
-//            return pty.getSize().getColumns();
-//        } catch (Throwable t) {
-//            return -1;
-//        }
-//    }
+    @Override
+    public int systemStreamWidth(SystemStream stream) {
+        try (ExecPty pty = new ExecPty(this, stream, null)) {
+            return pty.getSize().getColumns();
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
 
     private static RedirectPipeCreator redirectPipeCreator;
 

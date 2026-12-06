@@ -32,7 +32,9 @@ import java.security.CryptoPrimitive;
 import java.security.GeneralSecurityException;
 import java.text.MessageFormat;
 import java.util.*;
+import javax.crypto.KDF;
 import javax.crypto.SecretKey;
+import javax.crypto.spec.HKDFParameterSpec;
 import javax.crypto.spec.IvParameterSpec;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLHandshakeException;
@@ -354,6 +356,9 @@ final class ServerHello {
                     clientHello);
             shc.serverHelloRandom = shm.serverRandom;
 
+            shc.handshakeSession.setRandoms(shc.clientHelloRandom,
+                    shc.serverHelloRandom);
+
             // Produce extensions for ServerHello handshake message.
             SSLExtension[] serverHelloExtensions =
                 shc.sslConfig.getEnabledExtensions(
@@ -558,6 +563,34 @@ final class ServerHello {
                     clientHello);
             shc.serverHelloRandom = shm.serverRandom;
 
+            // For key derivation, we will either use the traditional Key
+            // Agreement (KA) model or the Key Encapsulation Mechanism (KEM)
+            // model, depending on what key exchange group is used.
+            //
+            // For KA flows, the server first receives the client's share,
+            // then generates its key share, and finally comes here.
+            // However, this is changed for KEM: the server
+            // must perform both actions — derive the secret and generate
+            // the key encapsulation message at the same time during
+            // encapsulation in SHKeyShareProducer.
+            //
+            // Traditional Key Agreement (KA):
+            //   - Both peers generate a key share and exchange it.
+            //   - Each peer computes a shared secret sometime after
+            //     receiving the other's key share.
+            //
+            // Key Encapsulation Mechanism (KEM):
+            //  The client publishes a public key via a KeyShareExtension,
+            //  which the server uses to:
+            //
+            //  - generate the shared secret
+            //  - encapsulate the message which is sent to the client in
+            //    another KeyShareExtension
+            //
+            //  The derived shared secret must be stored in a
+            //  KEMSenderPossession so it can be retrieved for handshake
+            //  traffic secret derivation later.
+
             // Produce extensions for ServerHello handshake message.
             SSLExtension[] serverHelloExtensions =
                     shc.sslConfig.getEnabledExtensions(
@@ -583,9 +616,26 @@ final class ServerHello {
                         "Not negotiated key shares");
             }
 
-            SSLKeyDerivation handshakeKD = ke.createKeyDerivation(shc);
-            SecretKey handshakeSecret = handshakeKD.deriveKey(
-                    "TlsHandshakeSecret", null);
+            SecretKey handshakeSecret = null;
+
+            // For KEM, the shared secret has already been generated and
+            // stored in the server’s possession (KEMSenderPossession)
+            // during encapsulation in SHKeyShareProducer.
+            //
+            // Only one key share is selected by the server, so at most one
+            // possession will contain the pre-derived shared secret.
+            for (var pos : shc.handshakePossessions) {
+                if (pos instanceof KEMKeyExchange.KEMSenderPossession xp) {
+                    handshakeSecret = xp.getKey();
+                    break;
+                }
+            }
+
+            if (handshakeSecret == null) {
+                SSLKeyDerivation handshakeKD = ke.createKeyDerivation(shc);
+                handshakeSecret = handshakeKD.deriveKey(
+                        "TlsHandshakeSecret");
+            }
 
             SSLTrafficKeyDerivation kdg =
                 SSLTrafficKeyDerivation.valueOf(shc.negotiatedProtocol);
@@ -601,15 +651,12 @@ final class ServerHello {
 
             // update the handshake traffic read keys.
             SecretKey readSecret = kd.deriveKey(
-                    "TlsClientHandshakeTrafficSecret", null);
+                    "TlsClientHandshakeTrafficSecret");
             SSLKeyDerivation readKD =
                     kdg.createKeyDerivation(shc, readSecret);
-            SecretKey readKey = readKD.deriveKey(
-                    "TlsKey", null);
-            SecretKey readIvSecret = readKD.deriveKey(
-                    "TlsIv", null);
+            SecretKey readKey = readKD.deriveKey("TlsKey");
             IvParameterSpec readIv =
-                    new IvParameterSpec(readIvSecret.getEncoded());
+                    new IvParameterSpec(readKD.deriveData("TlsIv"));
             SSLReadCipher readCipher;
             try {
                 readCipher =
@@ -635,15 +682,12 @@ final class ServerHello {
 
             // update the handshake traffic write secret.
             SecretKey writeSecret = kd.deriveKey(
-                    "TlsServerHandshakeTrafficSecret", null);
+                    "TlsServerHandshakeTrafficSecret");
             SSLKeyDerivation writeKD =
                     kdg.createKeyDerivation(shc, writeSecret);
-            SecretKey writeKey = writeKD.deriveKey(
-                    "TlsKey", null);
-            SecretKey writeIvSecret = writeKD.deriveKey(
-                    "TlsIv", null);
+            SecretKey writeKey = writeKD.deriveKey("TlsKey");
             IvParameterSpec writeIv =
-                    new IvParameterSpec(writeIvSecret.getEncoded());
+                    new IvParameterSpec(writeKD.deriveData("TlsIv"));
             SSLWriteCipher writeCipher;
             try {
                 writeCipher =
@@ -744,6 +788,15 @@ final class ServerHello {
         public byte[] produce(ConnectionContext context,
                 HandshakeMessage message) throws IOException {
             ServerHandshakeContext shc = (ServerHandshakeContext) context;
+
+
+            if (shc.sentHRR) {
+                throw shc.conContext.fatal(
+                        Alert.HANDSHAKE_FAILURE,
+                        "TLS 1.3 server MUST NOT send a second HelloRetryRequest " +
+                        "in the same connection");
+            }
+
             ClientHelloMessage clientHello = (ClientHelloMessage) message;
 
             // negotiate the cipher suite.
@@ -779,6 +832,7 @@ final class ServerHello {
             // Output the handshake message.
             hhrm.write(shc.handshakeOutput);
             shc.handshakeOutput.flush();
+            shc.sentHRR = true;
 
             // In TLS1.3 middlebox compatibility mode the server sends a
             // dummy change_cipher_spec record immediately after its
@@ -1133,6 +1187,9 @@ final class ServerHello {
                         chc.sslConfig.maximumPacketSize);
             }
 
+            chc.handshakeSession.setRandoms(chc.clientHelloRandom,
+                    chc.serverHelloRandom);
+
             //
             // update
             //
@@ -1195,12 +1252,13 @@ final class ServerHello {
 
         try {
             CipherSuite.HashAlg hashAlg = hc.negotiatedCipherSuite.hashAlg;
-            HKDF hkdf = new HKDF(hashAlg.name);
-            byte[] zeros = new byte[hashAlg.hashLength];
-            SecretKey earlySecret = hkdf.extract(zeros, psk, "TlsEarlySecret");
+            KDF hkdf = KDF.getInstance(hashAlg.hkdfAlgorithm);
+            SecretKey earlySecret = hkdf.deriveKey("TlsEarlySecret",
+                    HKDFParameterSpec.ofExtract().addIKM(psk)
+                    .addSalt(new byte[hashAlg.hashLength]).extractOnly());
             hc.handshakeKeyDerivation =
                     new SSLSecretDerivation(hc, earlySecret);
-        } catch  (GeneralSecurityException gse) {
+        } catch (GeneralSecurityException gse) {
             throw new SSLHandshakeException("Could not generate secret", gse);
         }
     }
@@ -1284,7 +1342,7 @@ final class ServerHello {
 
             SSLKeyDerivation handshakeKD = ke.createKeyDerivation(chc);
             SecretKey handshakeSecret = handshakeKD.deriveKey(
-                    "TlsHandshakeSecret", null);
+                    "TlsHandshakeSecret");
             SSLTrafficKeyDerivation kdg =
                 SSLTrafficKeyDerivation.valueOf(chc.negotiatedProtocol);
             if (kdg == null) {
@@ -1299,16 +1357,13 @@ final class ServerHello {
 
             // update the handshake traffic read keys.
             SecretKey readSecret = secretKD.deriveKey(
-                    "TlsServerHandshakeTrafficSecret", null);
+                    "TlsServerHandshakeTrafficSecret");
 
             SSLKeyDerivation readKD =
                     kdg.createKeyDerivation(chc, readSecret);
-            SecretKey readKey = readKD.deriveKey(
-                    "TlsKey", null);
-            SecretKey readIvSecret = readKD.deriveKey(
-                    "TlsIv", null);
+            SecretKey readKey = readKD.deriveKey("TlsKey");
             IvParameterSpec readIv =
-                    new IvParameterSpec(readIvSecret.getEncoded());
+                    new IvParameterSpec(readKD.deriveData("TlsIv"));
             SSLReadCipher readCipher;
             try {
                 readCipher =
@@ -1334,15 +1389,12 @@ final class ServerHello {
 
             // update the handshake traffic write keys.
             SecretKey writeSecret = secretKD.deriveKey(
-                    "TlsClientHandshakeTrafficSecret", null);
+                    "TlsClientHandshakeTrafficSecret");
             SSLKeyDerivation writeKD =
                     kdg.createKeyDerivation(chc, writeSecret);
-            SecretKey writeKey = writeKD.deriveKey(
-                    "TlsKey", null);
-            SecretKey writeIvSecret = writeKD.deriveKey(
-                    "TlsIv", null);
+            SecretKey writeKey = writeKD.deriveKey("TlsKey");
             IvParameterSpec writeIv =
-                    new IvParameterSpec(writeIvSecret.getEncoded());
+                    new IvParameterSpec(writeKD.deriveData("TlsIv"));
             SSLWriteCipher writeCipher;
             try {
                 writeCipher =

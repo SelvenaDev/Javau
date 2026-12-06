@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2021, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -22,7 +22,6 @@
  *
  */
 
-#include "precompiled.hpp"
 #include "classfile/classLoaderData.hpp"
 #include "classfile/javaClasses.hpp"
 #include "jfr/support/jfrSymbolTable.hpp"
@@ -56,13 +55,13 @@ static JfrSymbolTable& instance() {
 
 JfrSymbolTable* JfrSymbolTable::create() {
   assert(_instance == nullptr, "invariant");
-  assert_lock_strong(ClassLoaderDataGraph_lock);
+  assert_locked_or_safepoint(ClassLoaderDataGraph_lock);
   _instance = new JfrSymbolTable();
   return _instance;
 }
 
 void JfrSymbolTable::destroy() {
-  assert_lock_strong(ClassLoaderDataGraph_lock);
+  assert_locked_or_safepoint(ClassLoaderDataGraph_lock);
   if (_instance != nullptr) {
     delete _instance;
     _instance = nullptr;

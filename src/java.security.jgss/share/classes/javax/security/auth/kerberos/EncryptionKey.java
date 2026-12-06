@@ -174,9 +174,7 @@ public final class EncryptionKey implements SecretKey {
     }
 
     /**
-     * Returns a hash code for this {@code EncryptionKey}.
-     *
-     * @return a hash code for this {@code EncryptionKey}.
+     * {@return a hash code for this {@code EncryptionKey}}
      */
     @Override
     public int hashCode() {

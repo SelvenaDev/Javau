@@ -1,6 +1,6 @@
 # XJavau on iOS
 
-`XJavauRuntime` is an Objective-C++ bridge for embedding the interpreter-only XJavau runtime in an iOS app. It uses the JNI Invocation API and passes `-Xjavau` before launching a Java `main(String[])` method.
+This experimental bridge targets the OpenJDK 25.0.5.1-based Javau source tree. `XJavauRuntime` is an Objective-C++ bridge for embedding the interpreter-only XJavau runtime in an iOS app. It uses the JNI Invocation API and passes `-Xjavau` before launching a Java `main(String[])` method.
 
 ## App integration
 

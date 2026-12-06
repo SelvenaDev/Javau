@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2000, 2024, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -173,10 +173,6 @@ public class ToolEnvironment {
 
     boolean isSynthetic(Symbol sym) {
         return (sym.flags() & Flags.SYNTHETIC) != 0;
-    }
-
-    boolean isUnnamed(Symbol sym) {
-        return (sym.flags() & Flags.UNNAMED_CLASS) != 0;
     }
 
     void setElementToTreePath(Element e, TreePath tree) {

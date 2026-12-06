@@ -22,7 +22,6 @@
  *
  */
 
-#include "precompiled.hpp"
 
 #include "gc/shenandoah/shenandoahEvacOOMHandler.inline.hpp"
 #include "gc/shenandoah/shenandoahUtils.hpp"
@@ -184,4 +183,8 @@ void ShenandoahEvacOOMHandler::clear() {
   for (int i = 0; i < _num_counters; i++) {
     _threads_in_evac[i].clear();
   }
+}
+
+bool ShenandoahEvacOOMHandler::is_active() {
+  return ShenandoahThreadLocalData::evac_oom_scope_level(Thread::current()) > 0;
 }

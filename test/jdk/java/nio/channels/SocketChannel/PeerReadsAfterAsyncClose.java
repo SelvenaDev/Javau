@@ -81,8 +81,8 @@ class PeerReadsAfterAsyncClose {
                 });
                 thread.start();
                 try {
-                    // close SocketChannel when thread sampled in read()
-                    onReach(thread, "sun.nio.ch.SocketChannelImpl.read", () -> {
+                    // close SocketChannel when thread sampled in implRead
+                    onReach(thread, "sun.nio.ch.SocketChannelImpl.implRead", () -> {
                         try {
                             sc.close();
                         } catch (IOException ignore) { }

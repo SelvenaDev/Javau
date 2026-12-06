@@ -68,7 +68,7 @@ public class TestCodeCacheFull {
 
         List<RecordedEvent> events = Events.fromRecording(r);
         Events.hasEvents(events);
-        RecordedEvent event = events.get(0);
+        RecordedEvent event = events.getFirst();
 
         String codeBlobType = Events.assertField(event, "codeBlobType").notNull().getValue();
         BlobType blobType = blobTypeFromName(codeBlobType);

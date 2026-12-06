@@ -31,6 +31,10 @@
 #pragma optimize( "", off )
 #endif
 
+#ifdef _AIX
+#pragma align (natural)
+#endif
+
 struct S_I { int p0; };
 struct S_F { float p0; };
 struct S_D { double p0; };
@@ -115,3 +119,7 @@ struct S_PPI { void* p0; void* p1; int p2; };
 struct S_PPF { void* p0; void* p1; float p2; };
 struct S_PPD { void* p0; void* p1; double p2; };
 struct S_PPP { void* p0; void* p1; void* p2; };
+
+#ifdef _AIX
+#pragma align (reset)
+#endif

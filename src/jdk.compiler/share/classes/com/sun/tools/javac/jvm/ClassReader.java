@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1999, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -64,11 +64,11 @@ import com.sun.tools.javac.jvm.PoolConstant.NameAndType;
 import com.sun.tools.javac.main.Option;
 import com.sun.tools.javac.resources.CompilerProperties.Errors;
 import com.sun.tools.javac.resources.CompilerProperties.Fragments;
+import com.sun.tools.javac.resources.CompilerProperties.LintWarnings;
 import com.sun.tools.javac.resources.CompilerProperties.Warnings;
 import com.sun.tools.javac.util.*;
 import com.sun.tools.javac.util.ByteBuffer.UnderflowException;
 import com.sun.tools.javac.util.DefinedBy.Api;
-import com.sun.tools.javac.util.JCDiagnostic.DiagnosticPosition;
 import com.sun.tools.javac.util.JCDiagnostic.Fragment;
 
 import static com.sun.tools.javac.code.Flags.*;
@@ -119,10 +119,6 @@ public class ClassReader {
      */
     boolean allowRecords;
 
-   /** Lint option: warn about classfile issues
-     */
-    boolean lintClassfile;
-
     /** Switch: warn (instead of error) on illegal UTF-8
      */
     boolean warnOnIllegalUtf8;
@@ -130,8 +126,6 @@ public class ClassReader {
     /** Switch: preserve parameter names from the variable table.
      */
     public boolean saveParameterNames;
-
-    private final boolean addTypeAnnotationsToSymbol;
 
     /**
      * The currently selected profile.
@@ -144,6 +138,9 @@ public class ClassReader {
 
     /** The symbol table. */
     Symtab syms;
+
+    /** The root Lint config. */
+    Lint lint;
 
     Types types;
 
@@ -201,6 +198,9 @@ public class ClassReader {
     /** The minor version number of the class file being read. */
     int minorVersion;
 
+    /** true if the class file being read is a preview class file. */
+    boolean previewClassFile;
+
     /** UTF-8 validation level */
     Convert.Validation utf8validation;
 
@@ -219,6 +219,12 @@ public class ClassReader {
      * A table to hold the access flags of the method parameters.
      */
     int[] parameterAccessFlags;
+
+    /**
+     * A table to hold the access flags of the method parameters,
+     * for all parameters including synthetic and mandated ones.
+     */
+    int[] allParameterAccessFlags;
 
     /**
      * A table to hold annotations for method parameters.
@@ -297,9 +303,7 @@ public class ClassReader {
 
         typevars = WriteableScope.create(syms.noSymbol);
 
-        lintClassfile = Lint.instance(context).isEnabled(LintCategory.CLASSFILE);
-
-        addTypeAnnotationsToSymbol = options.getBoolean("addTypeAnnotationsToSymbol", false);
+        lint = Lint.instance(context);
 
         initAttributeReaders();
     }
@@ -313,7 +317,7 @@ public class ClassReader {
             c.members_field.enter(sym);
     }
 
-/************************************************************************
+/* **********************************************************************
  * Error Diagnoses
  ***********************************************************************/
 
@@ -343,7 +347,7 @@ public class ClassReader {
             dcfh);
     }
 
-/************************************************************************
+/* **********************************************************************
  * Buffer Access
  ***********************************************************************/
 
@@ -383,7 +387,7 @@ public class ClassReader {
         return res;
     }
 
-/************************************************************************
+/* **********************************************************************
  * Constant Pool Access
  ***********************************************************************/
 
@@ -442,7 +446,7 @@ public class ClassReader {
         return set;
     }
 
-/************************************************************************
+/* **********************************************************************
  * Reading Types
  ***********************************************************************/
 
@@ -595,8 +599,21 @@ public class ClassReader {
                 ClassSymbol t = enterClass(readName(signatureBuffer,
                                                          startSbp,
                                                          sbp - startSbp));
-                outer = new ClassType(outer, sigToTypes('>'), t) {
+                List<Type> actuals = sigToTypes('>');
+                List<Type> formals = ((ClassType)t.type.tsym.type).typarams_field;
+                if (formals != null) {
+                    if (actuals.isEmpty())
+                        actuals = formals;
+                }
+                /* actualsCp is final as it will be captured by the inner class below. We could avoid defining
+                 * this additional local variable and depend on field ClassType::typarams_field which `actuals` is
+                 * assigned to but then we would have a dependendy on the internal representation of ClassType which
+                 * could change in the future
+                 */
+                final List<Type> actualsCp = actuals;
+                outer = new ClassType(outer, actuals, t) {
                         boolean completed = false;
+                        boolean typeArgsSet = false;
                         @Override @DefinedBy(Api.LANGUAGE_MODEL)
                         public Type getEnclosingType() {
                             if (!completed) {
@@ -626,7 +643,27 @@ public class ClassReader {
                         public void setEnclosingType(Type outer) {
                             throw new UnsupportedOperationException();
                         }
-                    };
+
+                        @Override
+                        public List<Type> getTypeArguments() {
+                            if (!typeArgsSet) {
+                                typeArgsSet = true;
+                                List<Type> formalsCp = ((ClassType)t.type.tsym.type).typarams_field;
+                                if (formalsCp != null && !formalsCp.isEmpty()) {
+                                    if (actualsCp.length() == formalsCp.length()) {
+                                        List<Type> a = actualsCp;
+                                        List<Type> f = formalsCp;
+                                        while (a.nonEmpty()) {
+                                            a.head = a.head.withTypeVar(f.head);
+                                            a = a.tail;
+                                            f = f.tail;
+                                        }
+                                    }
+                                }
+                            }
+                            return super.getTypeArguments();
+                        }
+                };
                 switch (signature[sigp++]) {
                 case ';':
                     if (sigp < siglimit && signature[sigp] == '.') {
@@ -796,7 +833,7 @@ public class ClassReader {
         }
     }
 
-/************************************************************************
+/* **********************************************************************
  * Reading Attributes
  ***********************************************************************/
 
@@ -814,11 +851,11 @@ public class ClassReader {
                 if (majorVersion > version.major || (majorVersion == version.major && minorVersion >= version.minor))
                     return true;
 
-                if (lintClassfile && !warnedAttrs.contains(name)) {
+                if (!warnedAttrs.contains(name)) {
                     JavaFileObject prev = log.useSource(currentClassFile);
                     try {
-                        log.warning(LintCategory.CLASSFILE, (DiagnosticPosition) null,
-                                    Warnings.FutureAttr(name, version.major, version.minor, majorVersion, minorVersion));
+                        lint.logIfEnabled(
+                                    LintWarnings.FutureAttr(name, version.major, version.minor, majorVersion, minorVersion));
                     } finally {
                         log.useSource(prev);
                     }
@@ -1117,12 +1154,15 @@ public class ClassReader {
                     int newbp = bp + attrlen;
                     if (saveParameterNames) {
                         int numEntries = nextByte();
+                        allParameterAccessFlags = new int[numEntries];
                         parameterNameIndicesMp = new int[numEntries];
                         parameterAccessFlags = new int[numEntries];
+                        int allParamIndex = 0;
                         int index = 0;
                         for (int i = 0; i < numEntries; i++) {
                             int nameIndex = nextChar();
                             int flags = nextChar();
+                            allParameterAccessFlags[allParamIndex++] = flags;
                             if ((flags & (Flags.MANDATED | Flags.SYNTHETIC)) != 0) {
                                 continue;
                             }
@@ -1162,9 +1202,6 @@ public class ClassReader {
                             ModuleSymbol rsym = poolReader.getModule(nextChar());
                             Set<RequiresFlag> flags = readRequiresFlags(nextChar());
                             if (rsym == syms.java_base && majorVersion >= V54.major) {
-                                if (flags.contains(RequiresFlag.TRANSITIVE)) {
-                                    throw badClassFile("bad.requires.flag", RequiresFlag.TRANSITIVE);
-                                }
                                 if (flags.contains(RequiresFlag.STATIC_PHASE)) {
                                     throw badClassFile("bad.requires.flag", RequiresFlag.STATIC_PHASE);
                                 }
@@ -1467,7 +1504,7 @@ public class ClassReader {
         return null;
     }
 
-/************************************************************************
+/* **********************************************************************
  * Reading Java-language annotations
  ***********************************************************************/
 
@@ -1516,6 +1553,12 @@ public class ClassReader {
             } else if (proxy.type.tsym.flatName() == syms.valueBasedInternalType.tsym.flatName()) {
                 Assert.check(sym.kind == TYP);
                 sym.flags_field |= VALUE_BASED;
+            } else if (proxy.type.tsym.flatName() == syms.restrictedInternalType.tsym.flatName()) {
+                Assert.check(sym.kind == MTH);
+                sym.flags_field |= RESTRICTED;
+            } else if (proxy.type.tsym.flatName() == syms.requiresIdentityInternalType.tsym.flatName()) {
+                Assert.check(sym.kind == VAR);
+                sym.flags_field |= REQUIRES_IDENTITY;
             } else {
                 if (proxy.type.tsym == syms.annotationTargetType.tsym) {
                     target = proxy;
@@ -1529,6 +1572,12 @@ public class ClassReader {
                     setFlagIfAttributeTrue(proxy, sym, names.reflective, PREVIEW_REFLECTIVE);
                 }  else if (proxy.type.tsym == syms.valueBasedType.tsym && sym.kind == TYP) {
                     sym.flags_field |= VALUE_BASED;
+                }  else if (proxy.type.tsym == syms.restrictedType.tsym) {
+                    Assert.check(sym.kind == MTH);
+                    sym.flags_field |= RESTRICTED;
+                }  else if (proxy.type.tsym == syms.requiresIdentityType.tsym) {
+                    Assert.check(sym.kind == VAR);
+                    sym.flags_field |= REQUIRES_IDENTITY;
                 }
                 proxies.append(proxy);
             }
@@ -1558,7 +1607,14 @@ public class ClassReader {
         if (parameterAnnotations == null) {
             parameterAnnotations = new ParameterAnnotations[numParameters];
         } else if (parameterAnnotations.length != numParameters) {
-            throw badClassFile("bad.runtime.invisible.param.annotations", meth);
+            //the RuntimeVisibleParameterAnnotations and RuntimeInvisibleParameterAnnotations
+            //provide annotations for a different number of parameters, ignore:
+            lint.logIfEnabled(LintWarnings.RuntimeVisibleInvisibleParamAnnotationsMismatch(currentClassFile));
+            for (int pnum = 0; pnum < numParameters; pnum++) {
+                readAnnotations();
+            }
+            parameterAnnotations = null;
+            return ;
         }
         for (int pnum = 0; pnum < numParameters; pnum++) {
             if (parameterAnnotations[pnum] == null) {
@@ -2018,14 +2074,12 @@ public class ClassReader {
             // The method wasn't found: emit a warning and recover
             JavaFileObject prevSource = log.useSource(requestingOwner.classfile);
             try {
-                if (lintClassfile) {
-                    if (failure == null) {
-                        log.warning(Warnings.AnnotationMethodNotFound(container, name));
-                    } else {
-                        log.warning(Warnings.AnnotationMethodNotFoundReason(container,
+                if (failure == null) {
+                    lint.logIfEnabled(LintWarnings.AnnotationMethodNotFound(container, name));
+                } else {
+                    lint.logIfEnabled(LintWarnings.AnnotationMethodNotFoundReason(container,
                                                                             name,
                                                                             failure.getDetailValue()));//diagnostic, if present
-                    }
                 }
             } finally {
                 log.useSource(prevSource);
@@ -2139,7 +2193,7 @@ public class ClassReader {
 
         Type resolvePossibleProxyType(Type t) {
             if (t instanceof ProxyType proxyType) {
-                Assert.check(requestingOwner.owner.kind == MDL);
+                Assert.check(requestingOwner.owner instanceof ModuleSymbol);
                 ModuleSymbol prevCurrentModule = currentModule;
                 currentModule = (ModuleSymbol) requestingOwner.owner;
                 try {
@@ -2262,9 +2316,7 @@ public class ClassReader {
                 currentClassFile = classFile;
                 List<Attribute.TypeCompound> newList = deproxyTypeCompoundList(proxies);
                 sym.setTypeAttributes(newList.prependList(sym.getRawTypeAttributes()));
-                if (addTypeAnnotationsToSymbol) {
-                    addTypeAnnotationsToSymbol(sym, newList);
-                }
+                addTypeAnnotationsToSymbol(sym, newList);
             } finally {
                 currentClassFile = previousClassFile;
             }
@@ -2353,8 +2405,13 @@ public class ClassReader {
             if (!mt.restype.hasTag(TypeTag.VOID)) {
                 mt.restype = addTypeAnnotations(mt.restype, TargetType.METHOD_RETURN);
             }
-            if (mt.recvtype != null) {
-                mt.recvtype = addTypeAnnotations(mt.recvtype, TargetType.METHOD_RECEIVER);
+
+            Type recvtype = mt.recvtype != null ? mt.recvtype : s.implicitReceiverType();
+            if (recvtype != null) {
+                Type annotated = addTypeAnnotations(recvtype, TargetType.METHOD_RECEIVER);
+                if (annotated != recvtype) {
+                    mt.recvtype = annotated;
+                }
             }
             return null;
         }
@@ -2566,7 +2623,7 @@ public class ClassReader {
         }
     }
 
-/************************************************************************
+/* **********************************************************************
  * Reading Symbols
  ***********************************************************************/
 
@@ -2591,7 +2648,8 @@ public class ClassReader {
         char rawFlags = nextChar();
         long flags = adjustMethodFlags(rawFlags);
         Name name = poolReader.getName(nextChar());
-        Type type = poolReader.getType(nextChar());
+        Type descriptorType = poolReader.getType(nextChar());
+        Type type = descriptorType;
         if (currentOwner.isInterface() &&
                 (flags & ABSTRACT) == 0 && !name.equals(names.clinit)) {
             if (majorVersion > Version.V52.major ||
@@ -2608,6 +2666,7 @@ public class ClassReader {
             }
         }
         validateMethodType(name, type);
+        boolean forceLocal = false;
         if (name == names.init && currentOwner.hasOuterInstance()) {
             // Sometimes anonymous classes don't have an outer
             // instance, however, there is no reliable way to tell so
@@ -2615,7 +2674,8 @@ public class ClassReader {
             // ditto for local classes. Local classes that have an enclosing method set
             // won't pass the "hasOuterInstance" check above, but those that don't have an
             // enclosing method (i.e. from initializers) will pass that check.
-            boolean local = !currentOwner.owner.members().includes(currentOwner, LookupKind.NON_RECURSIVE);
+            boolean local = forceLocal =
+                    !currentOwner.owner.members().includes(currentOwner, LookupKind.NON_RECURSIVE);
             if (!currentOwner.name.isEmpty() && !local)
                 type = new MethodType(adjustMethodParams(flags, type.getParameterTypes()),
                                       type.getReturnType(),
@@ -2636,6 +2696,7 @@ public class ClassReader {
             currentOwner = prevOwner;
         }
         validateMethodType(name, m.type);
+        adjustParameterAnnotations(m, descriptorType, forceLocal);
         setParameters(m, type);
 
         if (Integer.bitCount(rawFlags & (PUBLIC | PRIVATE | PROTECTED)) > 1)
@@ -2754,26 +2815,147 @@ public class ClassReader {
             params.append(param);
             if (parameterAnnotations != null) {
                 ParameterAnnotations annotations = parameterAnnotations[annotationIndex];
-                if (annotations != null && annotations.proxies != null
-                        && !annotations.proxies.isEmpty()) {
-                    annotate.normal(new AnnotationCompleter(param, annotations.proxies));
+                if (annotations != null && annotations.proxies != null) {
+                    attachAnnotations(param, annotations.proxies);
                 }
             }
             nameIndexLvt += Code.width(t);
             nameIndexMp++;
             annotationIndex++;
         }
-        if (parameterAnnotations != null && parameterAnnotations.length != annotationIndex) {
-            throw badClassFile("bad.runtime.invisible.param.annotations", sym);
-        }
+        Assert.check(parameterAnnotations == null ||
+                     parameterAnnotations.length == annotationIndex);
         Assert.checkNull(sym.params);
         sym.params = params.toList();
         parameterAnnotations = null;
         parameterNameIndicesLvt = null;
         parameterNameIndicesMp = null;
+        allParameterAccessFlags = null;
         parameterAccessFlags = null;
     }
 
+    void adjustParameterAnnotations(MethodSymbol sym, Type methodDescriptor,
+                                    boolean forceLocal) {
+        if (parameterAnnotations == null) {
+            return ;
+        }
+
+        //the specification for Runtime(In)VisibleParameterAnnotations does not
+        //enforce any mapping between the method parameters and the recorded
+        //parameter annotation. Attempt a number of heuristics to adjust the
+        //adjust parameterAnnotations to the percieved number of parameters:
+
+        int methodParameterCount = sym.type.getParameterTypes().size();
+
+        if (methodParameterCount == parameterAnnotations.length) {
+            //we've got exactly as many parameter annotations as are parameters
+            //of the method (after considering a possible Signature attribute),
+            //no need to do anything. the parameter creation code will use
+            //the 1-1 mapping to restore the annotations:
+            return ;
+        }
+
+        if (allParameterAccessFlags != null) {
+            //MethodParameters attribute present, use it:
+
+            //count the number of non-synthetic and non-mandatory parameters:
+            int realParameters = 0;
+
+            for (int i = 0; i < allParameterAccessFlags.length; i++) {
+                if ((allParameterAccessFlags[i] & (SYNTHETIC | MANDATED)) == 0) {
+                    realParameters++;
+                }
+            }
+
+            int methodDescriptorParameterCount = methodDescriptor.getParameterTypes().size();
+
+            if (realParameters == parameterAnnotations.length &&
+                allParameterAccessFlags.length == methodDescriptorParameterCount) {
+                //if we have parameter annotations for each non-synthetic/mandatory parameter,
+                //and if Signature was not present, expand the parameterAnnotations to cover
+                //all the method descriptor's parameters:
+                if (sym.type == methodDescriptor) {
+                    ParameterAnnotations[] newParameterAnnotations =
+                            new ParameterAnnotations[methodParameterCount];
+                    int srcIndex = 0;
+
+                    for (int i = 0; i < methodParameterCount; i++) {
+                        if ((allParameterAccessFlags[i] & (SYNTHETIC | MANDATED)) == 0) {
+                            newParameterAnnotations[i] = parameterAnnotations[srcIndex++];
+                        }
+                    }
+
+                    parameterAnnotations = newParameterAnnotations;
+                } else {
+                    dropParameterAnnotations();
+                }
+            } else if (realParameters == methodParameterCount &&
+                       methodDescriptorParameterCount == parameterAnnotations.length &&
+                       allParameterAccessFlags.length == methodDescriptorParameterCount) {
+                //if there are as many parameter annotations as parameters in
+                //the method descriptor, and as many real parameters as parameters
+                //in the method's type (after accounting for Signature), shrink
+                //the parameterAnnotations to only cover the parameters from
+                //the method's type:
+                ParameterAnnotations[] newParameterAnnotations =
+                        new ParameterAnnotations[methodParameterCount];
+                int targetIndex = 0;
+
+                for (int i = 0; i < parameterAnnotations.length; i++) {
+                    if ((allParameterAccessFlags[i] & (SYNTHETIC | MANDATED)) == 0) {
+                        newParameterAnnotations[targetIndex++] = parameterAnnotations[i];
+                    }
+                }
+
+                parameterAnnotations = newParameterAnnotations;
+            } else {
+                dropParameterAnnotations();
+            }
+            return ;
+        }
+
+        if (!sym.isConstructor()) {
+            //if the number of parameter annotations and the number of parameters
+            //don't match, we don't have any heuristics to map one to the other
+            //unless the method is a constructor:
+            dropParameterAnnotations();
+            return ;
+        }
+
+        if (sym.owner.isEnum()) {
+            if (methodParameterCount == parameterAnnotations.length + 2 &&
+                sym.type == methodDescriptor) {
+                //handle constructors of enum types without the Signature attribute -
+                //there are the two synthetic parameters (name and ordinal) in the
+                //constructor, but there may be only parameter annotations for the
+                //real non-synthetic parameters:
+                ParameterAnnotations[] newParameterAnnotations = new ParameterAnnotations[parameterAnnotations.length + 2];
+                System.arraycopy(parameterAnnotations, 0, newParameterAnnotations, 2, parameterAnnotations.length);
+                parameterAnnotations = newParameterAnnotations;
+                return ;
+            }
+        } else if (sym.owner.isDirectlyOrIndirectlyLocal() || forceLocal) {
+            //local class may capture the enclosing instance (as the first parameter),
+            //and local variables (as trailing parameters)
+            //if there are less parameter annotations than parameters, put the existing
+            //ones starting with offset:
+            if (methodParameterCount > parameterAnnotations.length &&
+                sym.type == methodDescriptor) {
+                ParameterAnnotations[] newParameterAnnotations = new ParameterAnnotations[methodParameterCount];
+                System.arraycopy(parameterAnnotations, 0, newParameterAnnotations, 1, parameterAnnotations.length);
+                parameterAnnotations = newParameterAnnotations;
+                return ;
+            }
+        }
+
+        //no heuristics worked, drop the annotations:
+        dropParameterAnnotations();
+    }
+
+    private void dropParameterAnnotations() {
+        parameterAnnotations = null;
+        lint.logIfEnabled(LintWarnings.RuntimeInvisibleParameterAnnotations(currentClassFile));
+    }
     /**
      * Creates the parameter at the position {@code mpIndex} in the parameter list of the owning method.
      * Flags are optionally read from the MethodParameters attribute.
@@ -3001,7 +3183,7 @@ public class ClassReader {
         majorVersion = nextChar();
         int maxMajor = Version.MAX().major;
         int maxMinor = Version.MAX().minor;
-        boolean previewClassFile =
+        previewClassFile =
                 minorVersion == ClassFile.PREVIEW_MINOR_VERSION;
         if (majorVersion > maxMajor ||
             majorVersion * 1000 + minorVersion <
@@ -3034,14 +3216,6 @@ public class ClassReader {
             signatureBuffer = new byte[ns];
         }
         readClass(c);
-        if (previewClassFile) {
-            if ((c.flags_field & SYNTHETIC) != 0 &&
-                    c.owner.kind == PCK &&
-                    (c.flags_field & AUXILIARY) == 0 &&
-                    (c.flags_field & FINAL) != 0) {
-                c.flags_field |= UNNAMED_CLASS;
-            }
-        }
     }
 
     public void readClassFile(ClassSymbol c) {
@@ -3117,7 +3291,7 @@ public class ClassReader {
      */
     public boolean filling = false;
 
-/************************************************************************
+/* **********************************************************************
  * Adjusting flags
  ***********************************************************************/
 

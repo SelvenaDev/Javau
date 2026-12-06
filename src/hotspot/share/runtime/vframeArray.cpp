@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1997, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 1997, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -22,7 +22,6 @@
  *
  */
 
-#include "precompiled.hpp"
 #include "classfile/vmSymbols.hpp"
 #include "code/vmreg.inline.hpp"
 #include "interpreter/bytecode.hpp"
@@ -44,9 +43,6 @@
 #include "runtime/vframe_hp.hpp"
 #include "utilities/copy.hpp"
 #include "utilities/events.hpp"
-#ifdef COMPILER2
-#include "opto/runtime.hpp"
-#endif
 
 int vframeArrayElement:: bci(void) const { return (_bci == SynchronizationEntryBCI ? 0 : _bci); }
 
@@ -140,7 +136,7 @@ void vframeArrayElement::fill_in(compiledVFrame* vf, bool realloc_failures) {
         _locals->add( new StackValue());
         break;
       case T_INT:
-        _locals->add( new StackValue(value->get_int()));
+        _locals->add( new StackValue(value->get_intptr()));
         break;
       default:
         ShouldNotReachHere();
@@ -167,7 +163,7 @@ void vframeArrayElement::fill_in(compiledVFrame* vf, bool realloc_failures) {
         _expressions->add( new StackValue());
         break;
       case T_INT:
-        _expressions->add( new StackValue(value->get_int()));
+        _expressions->add( new StackValue(value->get_intptr()));
         break;
       default:
         ShouldNotReachHere();
@@ -322,7 +318,7 @@ void vframeArrayElement::unpack_on_stack(int caller_actual_parameters,
            "should be held, after move_to");
   }
   if (ProfileInterpreter) {
-    iframe()->interpreter_frame_set_mdp(0); // clear out the mdp.
+    iframe()->interpreter_frame_set_mdp(nullptr); // clear out the mdp.
   }
   iframe()->interpreter_frame_set_bcp(bcp);
   if (ProfileInterpreter) {
@@ -353,7 +349,7 @@ void vframeArrayElement::unpack_on_stack(int caller_actual_parameters,
     assert(!is_bottom_frame || !(caller->is_compiled_caller() && addr >= caller->unextended_sp()), "overwriting caller frame!");
     switch(value->type()) {
       case T_INT:
-        *addr = value->get_int();
+        *addr = value->get_intptr();
 #ifndef PRODUCT
         if (PrintDeoptimizationDetails) {
           tty->print_cr(" - Reconstructed expression %d (INT): %d", i, (int)(*addr));
@@ -361,7 +357,7 @@ void vframeArrayElement::unpack_on_stack(int caller_actual_parameters,
 #endif // !PRODUCT
         break;
       case T_OBJECT:
-        *addr = value->get_int(T_OBJECT);
+        *addr = value->get_intptr(T_OBJECT);
 #ifndef PRODUCT
         if (PrintDeoptimizationDetails) {
           tty->print(" - Reconstructed expression %d (OBJECT): ", i);
@@ -397,7 +393,7 @@ void vframeArrayElement::unpack_on_stack(int caller_actual_parameters,
     assert(!is_bottom_frame || !(caller->is_compiled_caller() && addr >= caller->unextended_sp()), "overwriting caller frame!");
     switch(value->type()) {
       case T_INT:
-        *addr = value->get_int();
+        *addr = value->get_intptr();
 #ifndef PRODUCT
         if (PrintDeoptimizationDetails) {
           tty->print_cr(" - Reconstructed local %d (INT): %d", i, (int)(*addr));
@@ -405,7 +401,7 @@ void vframeArrayElement::unpack_on_stack(int caller_actual_parameters,
 #endif // !PRODUCT
         break;
       case T_OBJECT:
-        *addr = value->get_int(T_OBJECT);
+        *addr = value->get_intptr(T_OBJECT);
 #ifndef PRODUCT
         if (PrintDeoptimizationDetails) {
           tty->print(" - Reconstructed local %d (OBJECT): ", i);

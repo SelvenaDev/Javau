@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1997, 2022, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 1997, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -30,7 +30,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.regex.*;
 
-
 import java.security.*;
 import java.security.Provider.Service;
 import java.security.spec.AlgorithmParameterSpec;
@@ -46,6 +45,7 @@ import java.nio.ReadOnlyBufferException;
 import sun.security.util.Debug;
 import sun.security.jca.*;
 import sun.security.util.KnownOIDs;
+import sun.security.util.CryptoAlgorithmConstraints;
 
 /**
  * This class provides the functionality of a cryptographic cipher for
@@ -148,7 +148,8 @@ import sun.security.util.KnownOIDs;
  * <li>{@code AES/CBC/PKCS5Padding} (128)</li>
  * <li>{@code AES/ECB/NoPadding} (128)</li>
  * <li>{@code AES/ECB/PKCS5Padding} (128)</li>
- * <li>{@code AES/GCM/NoPadding} (128)</li>
+ * <li>{@code AES/GCM/NoPadding} (128, 256)</li>
+ * <li>{@code ChaCha20-Poly1305}</li>
  * <li>{@code DESede/CBC/NoPadding} (168)</li>
  * <li>{@code DESede/CBC/PKCS5Padding} (168)</li>
  * <li>{@code DESede/ECB/NoPadding} (168)</li>
@@ -164,6 +165,11 @@ import sun.security.util.KnownOIDs;
  * Consult the release documentation for your implementation to see if any
  * other transformations are supported.
  *
+ * @spec https://www.rfc-editor.org/info/rfc5116
+ *      RFC 5116: An Interface and Algorithms for Authenticated Encryption
+ * @spec https://www.rfc-editor.org/info/rfc7539
+ *      RFC 7539: ChaCha20 and Poly1305 for IETF Protocols
+ * @spec security/standard-names.html Java Security Standard Algorithm Names
  * @author Jan Luehe
  * @see KeyGenerator
  * @see SecretKey
@@ -310,19 +316,23 @@ public class Cipher {
 
     private static final String SHA512TRUNCATED = "SHA512/2";
 
+    // Parse the specified cipher transformation for algorithm and the
+    // optional mode and padding. If the transformation contains only
+    // algorithm, then only algorithm is returned. Otherwise, the
+    // transformation must contain all 3 and they must be non-empty.
     private static String[] tokenizeTransformation(String transformation)
             throws NoSuchAlgorithmException {
         if (transformation == null) {
             throw new NoSuchAlgorithmException("No transformation given");
         }
+
         /*
-         * array containing the components of a cipher transformation:
+         * Components of a cipher transformation:
          *
-         * index 0: algorithm component (e.g., AES)
-         * index 1: feedback component (e.g., CFB)
-         * index 2: padding component (e.g., PKCS5Padding)
+         * 1) algorithm component (e.g., AES)
+         * 2) feedback component (e.g., CFB) - optional
+         * 3) padding component (e.g., PKCS5Padding) - optional
          */
-        String[] parts = { "", "", "" };
 
         // check if the transformation contains algorithms with "/" in their
         // name which can cause the parsing logic to go wrong
@@ -331,27 +341,35 @@ public class Cipher {
         int startIdx = (sha512Idx == -1 ? 0 :
                 sha512Idx + SHA512TRUNCATED.length());
         int endIdx = transformation.indexOf('/', startIdx);
-        if (endIdx == -1) {
-            // algorithm
-            parts[0] = transformation.trim();
+
+        boolean algorithmOnly = (endIdx == -1);
+        String algo = (algorithmOnly ? transformation.trim() :
+                transformation.substring(0, endIdx).trim());
+        if (algo.isEmpty()) {
+            throw new NoSuchAlgorithmException("Invalid transformation: " +
+                                   "algorithm not specified-"
+                                   + transformation);
+        }
+        if (algorithmOnly) { // done
+            return new String[] { algo };
         } else {
-            // algorithm/mode/padding
-            parts[0] = transformation.substring(0, endIdx).trim();
+            // continue parsing mode and padding
             startIdx = endIdx+1;
             endIdx = transformation.indexOf('/', startIdx);
             if (endIdx == -1) {
                 throw new NoSuchAlgorithmException("Invalid transformation"
                             + " format:" + transformation);
             }
-            parts[1] = transformation.substring(startIdx, endIdx).trim();
-            parts[2] = transformation.substring(endIdx+1).trim();
-        }
-        if (parts[0].isEmpty()) {
-            throw new NoSuchAlgorithmException("Invalid transformation: " +
-                                   "algorithm not specified-"
+            String mode = transformation.substring(startIdx, endIdx).trim();
+            String padding = transformation.substring(endIdx+1).trim();
+            // ensure mode and padding are specified
+            if (mode.isEmpty() || padding.isEmpty()) {
+                throw new NoSuchAlgorithmException("Invalid transformation: " +
+                                   "missing mode and/or padding-"
                                    + transformation);
+            }
+            return new String[] { algo, mode, padding };
         }
-        return parts;
     }
 
     // Provider attribute name for supported chaining mode
@@ -447,22 +465,17 @@ public class Cipher {
             throws NoSuchAlgorithmException {
         String[] parts = tokenizeTransformation(transformation);
 
-        String alg = parts[0];
-        String mode = parts[1];
-        String pad = parts[2];
-
-        if ((mode.length() == 0) && (pad.length() == 0)) {
+        if (parts.length == 1) {
             // Algorithm only
-            Transform tr = new Transform(alg, "", null, null);
-            return Collections.singletonList(tr);
+            return List.of(new Transform(parts[0], "", null, null));
         } else {
-            // Algorithm w/ at least mode or padding or both
-            List<Transform> list = new ArrayList<>(4);
-            list.add(new Transform(alg, "/" + mode + "/" + pad, null, null));
-            list.add(new Transform(alg, "/" + mode, null, pad));
-            list.add(new Transform(alg, "//" + pad, mode, null));
-            list.add(new Transform(alg, "", mode, pad));
-            return list;
+            // Algorithm w/ both mode and padding
+            return List.of(
+                    new Transform(parts[0], "/" + parts[1] + "/" + parts[2],
+                    null, null),
+                    new Transform(parts[0], "/" + parts[1], null, parts[2]),
+                    new Transform(parts[0], "//" + parts[2], parts[1], null),
+                    new Transform(parts[0], "", parts[1], parts[2]));
         }
     }
 
@@ -515,6 +528,7 @@ public class Cipher {
      * Java Security Standard Algorithm Names Specification</a>
      * for information about standard transformation names.
      *
+     * @spec security/standard-names.html Java Security Standard Algorithm Names
      * @return a {@code Cipher} object that implements the requested
      * transformation
      *
@@ -534,15 +548,21 @@ public class Cipher {
         if ((transformation == null) || transformation.isEmpty()) {
             throw new NoSuchAlgorithmException("Null or empty transformation");
         }
+
+        // throws NoSuchAlgorithmException if java.security disables it
+        if (!CryptoAlgorithmConstraints.permits("Cipher", transformation)) {
+            throw new NoSuchAlgorithmException(transformation +
+                    " is disabled");
+        }
+
         List<Transform> transforms = getTransforms(transformation);
         List<ServiceId> cipherServices = new ArrayList<>(transforms.size());
         for (Transform transform : transforms) {
             cipherServices.add(new ServiceId("Cipher", transform.transform));
         }
-        List<Service> services = GetInstance.getServices(cipherServices);
         // make sure there is at least one service from a signed provider
         // and that it can use the specified mode and padding
-        Iterator<Service> t = services.iterator();
+        Iterator<Service> t = GetInstance.getServices(cipherServices);
         Exception failure = null;
         while (t.hasNext()) {
             Service s = t.next();
@@ -607,6 +627,7 @@ public class Cipher {
      *
      * @param provider the name of the provider
      *
+     * @spec security/standard-names.html Java Security Standard Algorithm Names
      * @return a {@code Cipher} object that implements the requested
      * transformation
      *
@@ -679,6 +700,7 @@ public class Cipher {
      *
      * @param provider the provider
      *
+     * @spec security/standard-names.html Java Security Standard Algorithm Names
      * @return a {@code Cipher} object that implements the requested
      * transformation
      *
@@ -706,6 +728,13 @@ public class Cipher {
         if (provider == null) {
             throw new IllegalArgumentException("Missing provider");
         }
+
+        // throws NoSuchAlgorithmException if java.security disables it
+        if (!CryptoAlgorithmConstraints.permits("Cipher", transformation)) {
+            throw new NoSuchAlgorithmException(transformation +
+                    " is disabled");
+        }
+
         Exception failure = null;
         List<Transform> transforms = getTransforms(transformation);
         boolean providerChecked = false;
@@ -1815,8 +1844,8 @@ public class Cipher {
 
     /**
      * Ensures that {@code Cipher} object is in a valid state for update() and
-     * doFinal() calls - should be initialized and in ENCRYPT_MODE or
-     * DECRYPT_MODE.
+     * doFinal() calls - should be initialized and in {@code ENCRYPT_MODE} or
+     * {@code DECRYPT_MODE}.
      * @throws IllegalStateException if this {@code Cipher} object is not in
      * valid state
      */
@@ -1851,7 +1880,8 @@ public class Cipher {
      * new block
      *
      * @throws IllegalStateException if this {@code Cipher} object is in a
-     * wrong state (e.g., has not been initialized)
+     * wrong state (e.g., has not been initialized, or is not
+     * in {@code ENCRYPT_MODE} or {@code DECRYPT_MODE})
      */
     public final byte[] update(byte[] input) {
         checkCipherState();
@@ -1890,7 +1920,8 @@ public class Cipher {
      * new block.
      *
      * @throws IllegalStateException if this {@code Cipher} object
-     * is in a wrong state (e.g., has not been initialized)
+     * is in a wrong state (e.g., has not been initialized, or is not
+     * in {@code ENCRYPT_MODE} or {@code DECRYPT_MODE})
      */
     public final byte[] update(byte[] input, int inputOffset, int inputLen) {
         checkCipherState();
@@ -1940,7 +1971,8 @@ public class Cipher {
      * @return the number of bytes stored in {@code output}
      *
      * @throws IllegalStateException if this {@code Cipher} object
-     * is in a wrong state (e.g., has not been initialized)
+     * is in a wrong state (e.g., has not been initialized, or is not
+     * in {@code ENCRYPT_MODE} or {@code DECRYPT_MODE})
      * @throws ShortBufferException if the given output buffer is too small
      * to hold the result
      */
@@ -1998,7 +2030,8 @@ public class Cipher {
      * @return the number of bytes stored in {@code output}
      *
      * @throws IllegalStateException if this {@code Cipher} object
-     * is in a wrong state (e.g., has not been initialized)
+     * is in a wrong state (e.g., has not been initialized, or is not
+     * in {@code ENCRYPT_MODE} or {@code DECRYPT_MODE})
      * @throws ShortBufferException if the given output buffer is too small
      * to hold the result
      */
@@ -2052,7 +2085,8 @@ public class Cipher {
      * @return the number of bytes stored in {@code output}
      *
      * @throws IllegalStateException if this {@code Cipher} object
-     * is in a wrong state (e.g., has not been initialized)
+     * is in a wrong state (e.g., has not been initialized, or is not
+     * in {@code ENCRYPT_MODE} or {@code DECRYPT_MODE})
      * @throws IllegalArgumentException if input and output are the
      *   same object
      * @throws ReadOnlyBufferException if the output buffer is read-only
@@ -2104,7 +2138,8 @@ public class Cipher {
      * @return the new buffer with the result
      *
      * @throws IllegalStateException if this {@code Cipher} object
-     * is in a wrong state (e.g., has not been initialized)
+     * is in a wrong state (e.g., has not been initialized, or is not
+     * in {@code ENCRYPT_MODE} or {@code DECRYPT_MODE})
      * @throws IllegalBlockSizeException if this cipher is a block cipher,
      * no padding has been requested (only in encryption mode), and the total
      * input length of the data processed by this cipher is not a multiple of
@@ -2161,7 +2196,8 @@ public class Cipher {
      * @return the number of bytes stored in {@code output}
      *
      * @throws IllegalStateException if this {@code Cipher} object
-     *  is in a wrong state (e.g., has not been initialized)
+     * is in a wrong state (e.g., has not been initialized, or is not
+     * in {@code ENCRYPT_MODE} or {@code DECRYPT_MODE})
      * @throws IllegalBlockSizeException if this cipher is a block cipher,
      * no padding has been requested (only in encryption mode), and the total
      * input length of the data processed by this cipher is not a multiple of
@@ -2218,7 +2254,8 @@ public class Cipher {
      * @return the new buffer with the result
      *
      * @throws IllegalStateException if this {@code Cipher} object
-     * is in a wrong state (e.g., has not been initialized)
+     * is in a wrong state (e.g., has not been initialized, or is not
+     * in {@code ENCRYPT_MODE} or {@code DECRYPT_MODE})
      * @throws IllegalBlockSizeException if this cipher is a block cipher,
      * no padding has been requested (only in encryption mode), and the total
      * input length of the data processed by this cipher is not a multiple of
@@ -2276,7 +2313,8 @@ public class Cipher {
      * @return the new buffer with the result
      *
      * @throws IllegalStateException if this {@code Cipher} object
-     * is in a wrong state (e.g., has not been initialized)
+     * is in a wrong state (e.g., has not been initialized, or is not
+     * in {@code ENCRYPT_MODE} or {@code DECRYPT_MODE})
      * @throws IllegalBlockSizeException if this cipher is a block cipher,
      * no padding has been requested (only in encryption mode), and the total
      * input length of the data processed by this cipher is not a multiple of
@@ -2347,7 +2385,8 @@ public class Cipher {
      * @return the number of bytes stored in {@code output}
      *
      * @throws IllegalStateException if this {@code Cipher} object
-     * is in a wrong state (e.g., has not been initialized)
+     * is in a wrong state (e.g., has not been initialized, or is not
+     * in  or {@code ENCRYPT_MODE} or {@code DECRYPT_MODE})
      * @throws IllegalBlockSizeException if this cipher is a block cipher,
      * no padding has been requested (only in encryption mode), and the total
      * input length of the data processed by this cipher is not a multiple of
@@ -2427,7 +2466,8 @@ public class Cipher {
      * @return the number of bytes stored in {@code output}
      *
      * @throws IllegalStateException if this {@code Cipher} object
-     * is in a wrong state (e.g., has not been initialized)
+     * is in a wrong state (e.g., has not been initialized, or is not
+     * in {@code ENCRYPT_MODE} or {@code DECRYPT_MODE})
      * @throws IllegalBlockSizeException if this cipher is a block cipher,
      * no padding has been requested (only in encryption mode), and the total
      * input length of the data processed by this cipher is not a multiple of
@@ -2503,7 +2543,8 @@ public class Cipher {
      * @return the number of bytes stored in {@code output}
      *
      * @throws IllegalStateException if this {@code Cipher} object
-     * is in a wrong state (e.g., has not been initialized)
+     * is in a wrong state (e.g., has not been initialized, or is not
+     * in {@code ENCRYPT_MODE} or {@code DECRYPT_MODE})
      * @throws IllegalArgumentException if input and output are the
      *   same object
      * @throws ReadOnlyBufferException if the output buffer is read-only
@@ -2551,7 +2592,7 @@ public class Cipher {
      * @return the wrapped key
      *
      * @throws IllegalStateException if this {@code Cipher} object is in a wrong
-     * state (e.g., has not been initialized)
+     * state (e.g., has not been initialized, or is not in {@code WRAP_MODE})
      *
      * @throws IllegalBlockSizeException if this cipher is a block
      * cipher, no padding has been requested, and the length of the
@@ -2595,8 +2636,8 @@ public class Cipher {
      *
      * @return the unwrapped key
      *
-     * @throws IllegalStateException if this {@code Cipher} object
-     *  is in a wrong state (e.g., has not been initialized)
+     * @throws IllegalStateException if this {@code Cipher} object is in a wrong
+     * state (e.g., has not been initialized, or is not in {@code UNWRAP_MODE})
      *
      * @throws NoSuchAlgorithmException if no installed providers
      * can create keys of type {@code wrappedKeyType} for the
@@ -2732,10 +2773,11 @@ public class Cipher {
      * @throws IllegalArgumentException if the {@code src}
      * byte array is {@code null}
      * @throws IllegalStateException if this {@code Cipher} object
-     *  is in a wrong state (e.g., has not been initialized),
-     * does not accept AAD, or if operating in either GCM or CCM mode and
-     * one of the {@code update} methods has already been called for the active
-     * encryption/decryption operation
+     * is in a wrong state (e.g., has not been initialized, or is not in
+     * {@code ENCRYPT_MODE} or {@code DECRYPT_MODE}), does not accept AAD,
+     * or if operating in either GCM or CCM mode and one of the {@code update}
+     * methods has already been called for the active encryption/decryption
+     * operation
      * @throws UnsupportedOperationException if the corresponding method
      * in the {@code CipherSpi} has not been overridden by an
      * implementation
@@ -2770,10 +2812,11 @@ public class Cipher {
      * {@code len} is greater than the length of the
      * {@code src} byte array
      * @throws IllegalStateException if this {@code Cipher} object
-     * is in a wrong state (e.g., has not been initialized),
-     * does not accept AAD, or if operating in either GCM or CCM mode and
-     * one of the {@code update} methods has already been called for the active
-     * encryption/decryption operation
+     * is in a wrong state (e.g., has not been initialized, or is not in
+     * {@code ENCRYPT_MODE} or {@code DECRYPT_MODE}), does not accept AAD,
+     * or if operating in either GCM or CCM mode and one of the {@code update}
+     * methods has already been called for the active encryption/decryption
+     * operation
      * @throws UnsupportedOperationException if the corresponding method
      * in the {@code CipherSpi} has not been overridden by an
      * implementation
@@ -2816,10 +2859,11 @@ public class Cipher {
      * @throws IllegalArgumentException if the {@code src ByteBuffer}
      * is {@code null}
      * @throws IllegalStateException if this {@code Cipher} object
-     * is in a wrong state (e.g., has not been initialized),
-     * does not accept AAD, or if operating in either GCM or CCM mode and
-     * one of the {@code update} methods has already been called for the active
-     * encryption/decryption operation
+     * is in a wrong state (e.g., has not been initialized, or is not in
+     * {@code ENCRYPT_MODE} or {@code DECRYPT_MODE}), does not accept AAD,
+     * or if operating in either GCM or CCM mode and one of the {@code update}
+     * methods has already been called for the active encryption/decryption
+     * operation
      * @throws UnsupportedOperationException if the corresponding method
      * in the {@code CipherSpi} has not been overridden by an
      * implementation

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2023, 2024, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -55,6 +55,17 @@
  *                   -Xcomp
  *                   compiler.arguments.TestC1Globals
  *
+ */
+
+/**
+ * @test
+ * @bug 8322781
+ * @requires vm.debug
+ * @summary Test flag with c1 value numbering
+ *
+ * @run main/othervm -XX:+PrintValueNumbering -XX:+Verbose -XX:-UseLocalValueNumbering
+ *                   -Xcomp -XX:TieredStopAtLevel=1
+ *                   compiler.arguments.TestC1Globals
  */
 
 package compiler.arguments;

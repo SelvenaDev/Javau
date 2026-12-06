@@ -26,7 +26,7 @@
  * @bug 8337660
  * @summary Test that C2 does not remove blocks with BoxLock nodes that are
  *          otherwise empty.
- * @run main/othervm -Xbatch -XX:+UnlockExperimentalVMOptions -XX:LockingMode=1
+ * @run main/othervm -Xbatch -XX:LockingMode=1
  *                   -XX:CompileOnly=compiler.locks.TestSynchronizeWithEmptyBlock::*
  *                   compiler.locks.TestSynchronizeWithEmptyBlock
  * @run main/othervm -Xbatch

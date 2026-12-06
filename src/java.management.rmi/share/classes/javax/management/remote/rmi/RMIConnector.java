@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2002, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2002, 2024, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -35,6 +35,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InvalidObjectException;
+import java.io.ObjectInputFilter;
 import java.io.ObjectInputStream;
 import java.io.ObjectStreamClass;
 import java.io.Serializable;
@@ -54,9 +55,6 @@ import java.rmi.server.RMIClientSocketFactory;
 import java.rmi.server.RemoteObject;
 import java.rmi.server.RemoteObjectInvocationHandler;
 import java.rmi.server.RemoteRef;
-import java.security.AccessController;
-import java.security.PrivilegedAction;
-import java.security.PrivilegedExceptionAction;
 import java.security.ProtectionDomain;
 import java.util.Arrays;
 import java.util.Collections;
@@ -102,7 +100,6 @@ import javax.naming.NamingException;
 import javax.rmi.ssl.SslRMIClientSocketFactory;
 import javax.security.auth.Subject;
 import jdk.internal.module.Modules;
-import sun.reflect.misc.ReflectUtil;
 import sun.rmi.server.UnicastRef2;
 import sun.rmi.transport.LiveRef;
 import java.io.NotSerializableException;
@@ -385,16 +382,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
         return connection.getConnectionId();
     }
 
-    public synchronized MBeanServerConnection getMBeanServerConnection()
-    throws IOException {
-        return getMBeanServerConnection(null);
-    }
-
-    @SuppressWarnings("removal")
-    public synchronized MBeanServerConnection
-            getMBeanServerConnection(Subject delegationSubject)
-            throws IOException {
-
+    public synchronized MBeanServerConnection getMBeanServerConnection() throws IOException {
         if (terminated) {
             if (logger.traceOn())
                 logger.trace("getMBeanServerConnection","[" + this.toString() +
@@ -406,8 +394,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                         "] is not connected.");
             throw new IOException("Not connected");
         }
-
-        return getConnectionWithSubject(delegationSubject);
+        return getConnection();
     }
 
     public void
@@ -516,10 +503,6 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
             }
         }
 
-        // Clean up MBeanServerConnection table
-        //
-        rmbscMap.clear();
-
         /* Send notification of closure.  We don't do this if the user
          * never called connect() on the connector, because there's no
          * connection id in that case.  */
@@ -563,12 +546,9 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
         final ObjectName[] names = new ObjectName[] {name};
         final MarshalledObject<NotificationFilter>[] filters =
                 Util.cast(new MarshalledObject<?>[] {filter});
-        final Subject[] delegationSubjects = new Subject[] {
-            delegationSubject
-        };
 
         final Integer[] listenerIDs =
-                addListenersWithSubjects(names,filters,delegationSubjects,
+                addListenersWithSubjects(names,filters,null,
                 reconnect);
 
         if (debug) logger.debug("addListenerWithSubject","listenerID="
@@ -594,7 +574,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
         try {
             listenerIDs = connection.addNotificationListeners(names,
                     filters,
-                    delegationSubjects);
+                    null);
         } catch (NoSuchObjectException noe) {
             // maybe reconnect
             if (reconnect) {
@@ -602,7 +582,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
 
                 listenerIDs = connection.addNotificationListeners(names,
                         filters,
-                        delegationSubjects);
+                        null);
             } else {
                 throw noe;
             }
@@ -623,14 +603,8 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
     // Implementation of MBeanServerConnection
     //--------------------------------------------------------------------
     private class RemoteMBeanServerConnection implements MBeanServerConnection {
-        private Subject delegationSubject;
 
         public RemoteMBeanServerConnection() {
-            this(null);
-        }
-
-        public RemoteMBeanServerConnection(Subject delegationSubject) {
-            this.delegationSubject = delegationSubject;
         }
 
         public ObjectInstance createMBean(String className,
@@ -650,13 +624,13 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
             try {
                 return connection.createMBean(className,
                         name,
-                        delegationSubject);
+                        null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
                 return connection.createMBean(className,
                         name,
-                        delegationSubject);
+                        null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -684,7 +658,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                 return connection.createMBean(className,
                         name,
                         loaderName,
-                        delegationSubject);
+                        null);
 
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
@@ -692,7 +666,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                 return connection.createMBean(className,
                         name,
                         loaderName,
-                        delegationSubject);
+                        null);
 
             } finally {
                 popDefaultClassLoader(old);
@@ -722,7 +696,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                         name,
                         sParams,
                         signature,
-                        delegationSubject);
+                        null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
@@ -730,7 +704,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                         name,
                         sParams,
                         signature,
-                        delegationSubject);
+                        null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -762,7 +736,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                         loaderName,
                         sParams,
                         signature,
-                        delegationSubject);
+                        null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
@@ -771,7 +745,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                         loaderName,
                         sParams,
                         signature,
-                        delegationSubject);
+                        null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -786,11 +760,11 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
 
             final ClassLoader old = pushDefaultClassLoader();
             try {
-                connection.unregisterMBean(name, delegationSubject);
+                connection.unregisterMBean(name, null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
-                connection.unregisterMBean(name, delegationSubject);
+                connection.unregisterMBean(name, null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -804,11 +778,11 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
 
             final ClassLoader old = pushDefaultClassLoader();
             try {
-                return connection.getObjectInstance(name, delegationSubject);
+                return connection.getObjectInstance(name, null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
-                return connection.getObjectInstance(name, delegationSubject);
+                return connection.getObjectInstance(name, null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -824,11 +798,11 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                     new MarshalledObject<QueryExp>(query);
             final ClassLoader old = pushDefaultClassLoader();
             try {
-                return connection.queryMBeans(name, sQuery, delegationSubject);
+                return connection.queryMBeans(name, sQuery, null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
-                return connection.queryMBeans(name, sQuery, delegationSubject);
+                return connection.queryMBeans(name, sQuery, null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -844,11 +818,11 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                     new MarshalledObject<QueryExp>(query);
             final ClassLoader old = pushDefaultClassLoader();
             try {
-                return connection.queryNames(name, sQuery, delegationSubject);
+                return connection.queryNames(name, sQuery, null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
-                return connection.queryNames(name, sQuery, delegationSubject);
+                return connection.queryNames(name, sQuery, null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -861,11 +835,11 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
 
             final ClassLoader old = pushDefaultClassLoader();
             try {
-                return connection.isRegistered(name, delegationSubject);
+                return connection.isRegistered(name, null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
-                return connection.isRegistered(name, delegationSubject);
+                return connection.isRegistered(name, null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -877,11 +851,11 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
 
             final ClassLoader old = pushDefaultClassLoader();
             try {
-                return connection.getMBeanCount(delegationSubject);
+                return connection.getMBeanCount(null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
-                return connection.getMBeanCount(delegationSubject);
+                return connection.getMBeanCount(null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -902,13 +876,13 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
             try {
                 return connection.getAttribute(name,
                         attribute,
-                        delegationSubject);
+                        null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
                 return connection.getAttribute(name,
                         attribute,
-                        delegationSubject);
+                        null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -927,14 +901,14 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
             try {
                 return connection.getAttributes(name,
                         attributes,
-                        delegationSubject);
+                        null);
 
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
                 return connection.getAttributes(name,
                         attributes,
-                        delegationSubject);
+                        null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -958,11 +932,11 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                     new MarshalledObject<Attribute>(attribute);
             final ClassLoader old = pushDefaultClassLoader();
             try {
-                connection.setAttribute(name, sAttribute, delegationSubject);
+                connection.setAttribute(name, sAttribute, null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
-                connection.setAttribute(name, sAttribute, delegationSubject);
+                connection.setAttribute(name, sAttribute, null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -986,13 +960,13 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
             try {
                 return connection.setAttributes(name,
                         sAttributes,
-                        delegationSubject);
+                        null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
                 return connection.setAttributes(name,
                         sAttributes,
-                        delegationSubject);
+                        null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -1021,7 +995,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                         operationName,
                         sParams,
                         signature,
-                        delegationSubject);
+                        null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
@@ -1029,7 +1003,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                         operationName,
                         sParams,
                         signature,
-                        delegationSubject);
+                        null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -1042,11 +1016,11 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
 
             final ClassLoader old = pushDefaultClassLoader();
             try {
-                return connection.getDefaultDomain(delegationSubject);
+                return connection.getDefaultDomain(null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
-                return connection.getDefaultDomain(delegationSubject);
+                return connection.getDefaultDomain(null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -1057,11 +1031,11 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
 
             final ClassLoader old = pushDefaultClassLoader();
             try {
-                return connection.getDomains(delegationSubject);
+                return connection.getDomains(null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
-                return connection.getDomains(delegationSubject);
+                return connection.getDomains(null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -1076,11 +1050,11 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
             if (logger.debugOn()) logger.debug("getMBeanInfo", "name=" + name);
             final ClassLoader old = pushDefaultClassLoader();
             try {
-                return connection.getMBeanInfo(name, delegationSubject);
+                return connection.getMBeanInfo(name, null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
-                return connection.getMBeanInfo(name, delegationSubject);
+                return connection.getMBeanInfo(name, null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -1099,13 +1073,13 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
             try {
                 return connection.isInstanceOf(name,
                         className,
-                        delegationSubject);
+                        null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
                 return connection.isInstanceOf(name,
                         className,
-                        delegationSubject);
+                        null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -1134,7 +1108,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                         listener,
                         sFilter,
                         sHandback,
-                        delegationSubject);
+                        null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
@@ -1142,7 +1116,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                         listener,
                         sFilter,
                         sHandback,
-                        delegationSubject);
+                        null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -1163,13 +1137,13 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
             try {
                 connection.removeNotificationListener(name,
                         listener,
-                        delegationSubject);
+                        null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
                 connection.removeNotificationListener(name,
                         listener,
-                        delegationSubject);
+                        null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -1200,7 +1174,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                         listener,
                         sFilter,
                         sHandback,
-                        delegationSubject);
+                        null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
@@ -1208,7 +1182,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                         listener,
                         sFilter,
                         sHandback,
-                        delegationSubject);
+                        null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -1237,10 +1211,9 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
             final Integer listenerID =
                     addListenerWithSubject(name,
                     new MarshalledObject<NotificationFilter>(filter),
-                    delegationSubject,true);
+                    null, true);
             rmiNotifClient.addNotificationListener(listenerID, name, listener,
-                    filter, handback,
-                    delegationSubject);
+                    filter, handback);
         }
 
         public void removeNotificationListener(ObjectName name,
@@ -1267,13 +1240,13 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
             try {
                 connection.removeNotificationListeners(name,
                         ret,
-                        delegationSubject);
+                        null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
                 connection.removeNotificationListeners(name,
                         ret,
-                        delegationSubject);
+                        null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -1309,13 +1282,13 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
             try {
                 connection.removeNotificationListeners(name,
                         new Integer[] {ret},
-                        delegationSubject);
+                        null);
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
 
                 connection.removeNotificationListeners(name,
                         new Integer[] {ret},
-                        delegationSubject);
+                        null);
             } finally {
                 popDefaultClassLoader(old);
             }
@@ -1433,12 +1406,11 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                 new ObjectName[] {MBeanServerDelegate.DELEGATE_NAME};
             final MarshalledObject<NotificationFilter>[] filters =
                 Util.cast(new MarshalledObject<?>[] {sFilter});
-            final Subject[] subjects = new Subject[] {null};
             try {
                 listenerIDs =
                         connection.addNotificationListeners(names,
                         filters,
-                        subjects);
+                        null);
 
             } catch (IOException ioe) {
                 communicatorAdmin.gotIOException(ioe);
@@ -1446,7 +1418,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                 listenerIDs =
                         connection.addNotificationListeners(names,
                         filters,
-                        subjects);
+                        null);
             }
             return listenerIDs[0];
         }
@@ -1564,7 +1536,6 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
 
             ClientListenerInfo[] clis = new ClientListenerInfo[len];
 
-            final Subject[] subjects = new Subject[len];
             final ObjectName[] names = new ObjectName[len];
             final NotificationListener[] listeners = new NotificationListener[len];
             final NotificationFilter[] filters = new NotificationFilter[len];
@@ -1573,7 +1544,6 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
             final Object[] handbacks = new Object[len];
 
             for (i=0;i<len;i++) {
-                subjects[i]  = old[i].getDelegationSubject();
                 names[i]     = old[i].getObjectName();
                 listeners[i] = old[i].getListener();
                 filters[i]   = old[i].getNotificationFilter();
@@ -1582,15 +1552,14 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
             }
 
             try {
-                Integer[] ids = addListenersWithSubjects(names,mFilters,subjects,false);
+                Integer[] ids = addListenersWithSubjects(names,mFilters,null,false);
 
                 for (i=0;i<len;i++) {
                     clis[i] = new ClientListenerInfo(ids[i],
                             names[i],
                             listeners[i],
                             filters[i],
-                            handbacks[i],
-                            subjects[i]);
+                            handbacks[i]);
                 }
 
                 rmiNotifClient.postReconnection(clis);
@@ -1605,15 +1574,14 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                 try {
                     Integer id = addListenerWithSubject(names[i],
                             new MarshalledObject<NotificationFilter>(filters[i]),
-                            subjects[i],
+                            null,
                             false);
 
                     clis[j++] = new ClientListenerInfo(id,
                             names[i],
                             listeners[i],
                             filters[i],
-                            handbacks[i],
-                            subjects[i]);
+                            handbacks[i]);
                 } catch (InstanceNotFoundException infe) {
                     logger.warning("reconnectNotificationListeners",
                             "Can't reconnect listener for " +
@@ -1745,7 +1713,6 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
 
     // Initialization of transient variables.
     private void initTransients() {
-        rmbscMap = new WeakHashMap<Subject, WeakReference<MBeanServerConnection>>();
         connected = false;
         terminated = false;
 
@@ -1846,6 +1813,74 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
         return (RMIServer) objref;
     }
 
+    /**
+     * ObjectInputFilter implementation for JMXServiceURL.
+     * Optional filters may be set from the env and System Property.
+     * If not decisive, the default filter is checked.
+     */
+    private static final class JMXURLObjectInputFilter implements ObjectInputFilter {
+
+        // Default filter.  Intentionally does NOT end in "!*", to leave some classes UNDECIDED.
+        private static final String DEFAULT_URL_FILTER_PATTERN =
+            // Permit proxy classes including older style jdk.proxy1.$Proxy0
+            "java.lang.reflect.Proxy;" +
+            "java.rmi.server.RemoteObjectInvocationHandler;" +
+            "jdk.proxy*;" +
+            "java.rmi.server.RemoteStub;" +
+            "java.rmi.server.RemoteObject;" +
+            "javax.management.remote.rmi.RMIServerImpl_Stub;";
+
+        private static final String URL_FILTER_OVERRIDE_PATTERN_NAME = "jmx.remote.rmi.connector.url.filter.pattern";
+
+        private final ObjectInputFilter envFilter;
+
+        private final ObjectInputFilter systemPropertyFilter;
+
+        private final ObjectInputFilter defaultFilter;
+
+        private static ObjectInputFilter filterFromPattern(String pattern) {
+            // createFilter returns null on empty pattern (pattern must not be null)
+            return ObjectInputFilter.Config.createFilter(pattern != null ? pattern : "");
+        }
+
+        public JMXURLObjectInputFilter(Map<String, ?> env) {
+            envFilter = filterFromPattern((String) env.get(URL_FILTER_OVERRIDE_PATTERN_NAME));
+            systemPropertyFilter = filterFromPattern(System.getProperty(URL_FILTER_OVERRIDE_PATTERN_NAME));
+            defaultFilter = ObjectInputFilter.Config.createFilter(DEFAULT_URL_FILTER_PATTERN);
+        }
+
+        @Override
+        public Status checkInput(FilterInfo info) {
+            Status status = Status.UNDECIDED;
+            // Check custom filters, if set.  Try next filter if UNDECIDED.
+            if (envFilter != null) {
+                status = envFilter.checkInput(info);
+                if (status != Status.UNDECIDED) {
+                    return status;
+                }
+            }
+            if (systemPropertyFilter != null) {
+                status = systemPropertyFilter.checkInput(info);
+                if (status != Status.UNDECIDED) {
+                    return status;
+                }
+            }
+            status = defaultFilter.checkInput(info);
+            if (status != Status.UNDECIDED) {
+                return status;
+            }
+            // Finally, permit client socket factory or RMIServer, to avoid requiring an exhaustive filter.
+            // Otherwise, return REJECTED.
+            Class<?> c = info.serialClass();
+            if (RMIClientSocketFactory.class.isAssignableFrom(c)
+                || RMIServer.class.isAssignableFrom(c)) {
+                return Status.ALLOWED;
+            } else {
+                return Status.REJECTED;
+            }
+        }
+    }
+
     private RMIServer findRMIServerJRMP(String base64, Map<String, ?> env)
         throws IOException {
         final byte[] serialized;
@@ -1862,13 +1897,16 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                 (loader == null) ?
                     new ObjectInputStream(bin) :
                     new ObjectInputStreamWithLoader(bin, loader);
+
+        oin.setObjectInputFilter(new JMXURLObjectInputFilter(env));
+
         final Object stub;
         try {
             stub = oin.readObject();
         } catch (ClassNotFoundException e) {
             throw new MalformedURLException("Class not found: " + e);
         }
-        return (RMIServer)stub;
+        return (RMIServer) stub;
     }
 
     private static final class ObjectInputStreamWithLoader
@@ -1886,28 +1924,19 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
         protected Class<?> resolveClass(ObjectStreamClass classDesc)
                 throws IOException, ClassNotFoundException {
             String name = classDesc.getName();
-            ReflectUtil.checkPackageAccess(name);
             return Class.forName(name, false, Objects.requireNonNull(loader));
         }
 
         private final ClassLoader loader;
     }
 
-    private MBeanServerConnection getConnectionWithSubject(Subject delegationSubject) {
+    private MBeanServerConnection getConnection() {
         MBeanServerConnection conn = null;
 
-        if (delegationSubject == null) {
-            if (nullSubjectConnRef == null
-                    || (conn = nullSubjectConnRef.get()) == null) {
-                conn = new RemoteMBeanServerConnection(null);
-                nullSubjectConnRef = new WeakReference<MBeanServerConnection>(conn);
-            }
-        } else {
-            WeakReference<MBeanServerConnection> wr = rmbscMap.get(delegationSubject);
-            if (wr == null || (conn = wr.get()) == null) {
-                conn = new RemoteMBeanServerConnection(delegationSubject);
-                rmbscMap.put(delegationSubject, new WeakReference<MBeanServerConnection>(conn));
-            }
+        if (nullSubjectConnRef == null
+                || (conn = nullSubjectConnRef.get()) == null) {
+            conn = new RemoteMBeanServerConnection();
+            nullSubjectConnRef = new WeakReference<MBeanServerConnection>(conn);
         }
         return conn;
     }
@@ -2002,51 +2031,7 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
                 "\4\0\1\0\14\0\0";
         final byte[] pRefByteCode =
                 NoCallStackClassLoader.stringToBytes(pRefByteCodeString);
-        PrivilegedExceptionAction<Constructor<?>> action =
-                new PrivilegedExceptionAction<Constructor<?>>() {
-            public Constructor<?> run() throws Exception {
-                Class<RMIConnector> thisClass = RMIConnector.class;
-                ClassLoader thisLoader = thisClass.getClassLoader();
-                ProtectionDomain thisProtectionDomain =
-                        thisClass.getProtectionDomain();
 
-                String proxyRefCName = ProxyRef.class.getName();
-                ClassLoader cl =
-                        new NoCallStackClassLoader(pRefClassName,
-                        pRefByteCode,
-                        new String[] { proxyRefCName },
-                        thisLoader,
-                        thisProtectionDomain);
-
-                Module jmxModule = ProxyRef.class.getModule();
-                Module rmiModule = RemoteRef.class.getModule();
-
-                String pkg = packageOf(pRefClassName);
-                assert pkg != null && pkg.length() > 0 &&
-                        !pkg.equals(packageOf(proxyRefCName));
-
-                ModuleDescriptor descriptor =
-                    ModuleDescriptor.newModule("jdk.remoteref", Set.of(SYNTHETIC))
-                        .packages(Set.of(pkg))
-                        .build();
-                Module m = Modules.defineModule(cl, descriptor, null);
-
-                // jdk.remoteref needs to read to java.base and jmxModule
-                Modules.addReads(m, Object.class.getModule());
-                Modules.addReads(m, jmxModule);
-                Modules.addReads(m, rmiModule);
-
-                // jdk.remoteref needs access to ProxyRef class
-                Modules.addExports(jmxModule, packageOf(proxyRefCName), m);
-
-                // java.management needs to instantiate the fabricated RemoteRef class
-                Modules.addReads(jmxModule, m);
-                Modules.addExports(m, pkg, jmxModule);
-
-                Class<?> c = cl.loadClass(pRefClassName);
-                return c.getConstructor(RemoteRef.class);
-            }
-        };
 
         Class<?> serverStubClass;
         try {
@@ -2064,9 +2049,48 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
         Constructor<?> constr;
         try {
             stubClass = Class.forName(rmiConnectionImplStubClassName);
-            @SuppressWarnings("removal")
-            Constructor<?> tmp = (Constructor<?>) AccessController.doPrivileged(action);
-            constr = tmp;
+
+            Class<RMIConnector> thisClass = RMIConnector.class;
+            ClassLoader thisLoader = thisClass.getClassLoader();
+            ProtectionDomain thisProtectionDomain =
+                    thisClass.getProtectionDomain();
+
+            String proxyRefCName = ProxyRef.class.getName();
+            ClassLoader cl =
+                    new NoCallStackClassLoader(pRefClassName,
+                    pRefByteCode,
+                    new String[] { proxyRefCName },
+                    thisLoader,
+                    thisProtectionDomain);
+
+            Module jmxModule = ProxyRef.class.getModule();
+            Module rmiModule = RemoteRef.class.getModule();
+
+            String pkg = packageOf(pRefClassName);
+            assert pkg != null && pkg.length() > 0 &&
+                    !pkg.equals(packageOf(proxyRefCName));
+
+            ModuleDescriptor descriptor =
+                ModuleDescriptor.newModule("jdk.remoteref", Set.of(SYNTHETIC))
+                    .packages(Set.of(pkg))
+                    .build();
+            Module m = Modules.defineModule(cl, descriptor, null);
+
+            // jdk.remoteref needs to read to java.base and jmxModule
+            Modules.addReads(m, Object.class.getModule());
+            Modules.addReads(m, jmxModule);
+            Modules.addReads(m, rmiModule);
+
+            // jdk.remoteref needs access to ProxyRef class
+            Modules.addExports(jmxModule, packageOf(proxyRefCName), m);
+
+            // java.management needs to instantiate the fabricated RemoteRef class
+            Modules.addReads(jmxModule, m);
+            Modules.addExports(m, pkg, jmxModule);
+
+            Class<?> c = cl.loadClass(pRefClassName);
+
+            constr = c.getConstructor(RemoteRef.class);
         } catch (Exception e) {
             logger.error("<clinit>",
                     "Failed to initialize proxy reference constructor "+
@@ -2210,33 +2234,22 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
     //--------------------------------------------------------------------
     // Private stuff - Find / Set default class loader
     //--------------------------------------------------------------------
-    @SuppressWarnings("removal")
     private ClassLoader pushDefaultClassLoader() {
         final Thread t = Thread.currentThread();
         final ClassLoader old =  t.getContextClassLoader();
-        if (defaultClassLoader != null)
-            AccessController.doPrivileged(new PrivilegedAction<Void>() {
-                public Void run() {
-                    if (t.getContextClassLoader() != defaultClassLoader) {
-                        t.setContextClassLoader(defaultClassLoader);
-                    }
-                    return null;
-                }
-            });
-            return old;
+        if (defaultClassLoader != null) {
+            if (t.getContextClassLoader() != defaultClassLoader) {
+                t.setContextClassLoader(defaultClassLoader);
+            }
+        }
+        return old;
     }
 
-    @SuppressWarnings("removal")
     private void popDefaultClassLoader(final ClassLoader old) {
-        AccessController.doPrivileged(new PrivilegedAction<Void>() {
-            public Void run() {
-                Thread t = Thread.currentThread();
-                if (t.getContextClassLoader() != old) {
-                    t.setContextClassLoader(old);
-                }
-                return null;
-            }
-        });
+        Thread t = Thread.currentThread();
+        if (t.getContextClassLoader() != old) {
+            t.setContextClassLoader(old);
+        }
     }
 
     //--------------------------------------------------------------------
@@ -2279,7 +2292,6 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
 
     private transient long clientNotifSeqNo = 0;
 
-    private transient WeakHashMap<Subject, WeakReference<MBeanServerConnection>> rmbscMap;
     private transient WeakReference<MBeanServerConnection> nullSubjectConnRef = null;
 
     private transient RMINotifClient rmiNotifClient;
@@ -2297,12 +2309,6 @@ public class RMIConnector implements JMXConnector, Serializable, JMXAddressable 
     private transient NotificationBroadcasterSupport connectionBroadcaster;
 
     private transient ClientCommunicatorAdmin communicatorAdmin;
-
-    /**
-     * A static WeakReference to an {@link org.omg.CORBA.ORB ORB} to
-     * connect unconnected stubs.
-     **/
-    private static volatile WeakReference<Object> orb = null;
 
     // TRACES & DEBUG
     //---------------

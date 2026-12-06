@@ -24,7 +24,7 @@
 
 /**
  * @test
- * @bug 8205445
+ * @bug 8205445 8314148
  * @summary Interop test between SunMSCAPI and SunRsaSign on RSASSA-PSS
  * @requires os.family == "windows"
  */

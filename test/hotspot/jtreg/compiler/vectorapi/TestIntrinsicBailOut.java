@@ -1,6 +1,6 @@
 /*
  * Copyright (C) 2021, 2022, Tencent. All rights reserved.
- * Copyright (c) 2024 Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2024, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -30,7 +30,6 @@ import java.nio.ByteOrder;
 
 /*
  * @test
- * @enablePreview
  * @bug 8262998
  * @summary Vector API intrinsincs should not modify IR when bailing out
  * @modules jdk.incubator.vector
@@ -40,7 +39,6 @@ import java.nio.ByteOrder;
 
 /*
  * @test
- * @enablePreview
  * @bug 8317299
  * @summary Vector API intrinsincs should handle JVM state correctly whith late inlining when compiling with -InlineUnsafeOps
  * @modules jdk.incubator.vector

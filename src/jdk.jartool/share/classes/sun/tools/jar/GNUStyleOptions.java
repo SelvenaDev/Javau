@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2015, 2022, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2015, 2024, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -30,6 +30,8 @@ import java.io.PrintWriter;
 import java.lang.module.ModuleDescriptor.Version;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 import jdk.internal.module.ModulePath;
@@ -251,6 +253,14 @@ class GNUStyleOptions {
                 void process(Main jartool, String opt, String arg) {
                     if (jartool.info == null)
                         jartool.info = GNUStyleOptions::printVersion;
+                }
+            },
+            new Option(true, true, OptionType.EXTRACT, "--dir") {
+                void process(Main jartool, String opt, String arg) throws BadArgs {
+                    if (jartool.xdestDir != null) {
+                        throw new BadArgs("error.extract.multiple.dest.dir").showUsage(true);
+                    }
+                    jartool.xdestDir = arg;
                 }
             }
     };

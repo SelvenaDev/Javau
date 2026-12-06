@@ -21,7 +21,6 @@
  * questions.
  *
  */
-#include "precompiled.hpp"
 #include "jvm_io.h"
 #include "logging/log.hpp"
 #include "logging/logSelection.hpp"
@@ -67,6 +66,23 @@ bool LogSelection::operator==(const LogSelection& ref) const {
 
 bool LogSelection::operator!=(const LogSelection& ref) const {
   return !operator==(ref);
+}
+
+bool LogSelection::superset_of(const LogSelection& other) const {
+  bool match;
+  for (size_t i = 0; i < other.ntags(); ++i) {
+    match = false;
+    for (size_t j = 0; j < _ntags; ++j) {
+      if (other._tags[i] == _tags[j]) {
+        match = true;
+        break;
+      }
+    }
+
+    if (!match) return false;
+  }
+
+  return true;
 }
 
 static LogSelection parse_internal(char *str, outputStream* errstream) {
@@ -128,7 +144,7 @@ static LogSelection parse_internal(char *str, outputStream* errstream) {
     }
     if (ntags == LogTag::MaxTags) {
       if (errstream != nullptr) {
-        errstream->print_cr("Too many tags in log selection '%s' (can only have up to " SIZE_FORMAT " tags).",
+        errstream->print_cr("Too many tags in log selection '%s' (can only have up to %zu tags).",
                                str, LogTag::MaxTags);
       }
       return LogSelection::Invalid;
@@ -228,7 +244,7 @@ double LogSelection::similarity(const LogSelection& other) const {
       }
     }
   }
-  return 2.0 * intersecting / (_ntags + other._ntags);
+  return 2.0 * (double)intersecting / (double)(_ntags + other._ntags);
 }
 
 // Comparator used for sorting LogSelections based on their similarity to a specific LogSelection.
@@ -324,7 +340,7 @@ void LogSelection::suggest_similar_matching(outputStream* out) const {
 
   // Sort found suggestions to suggest the best one first
   SimilarityComparator sc(*this);
-  QuickSort::sort(suggestions, nsuggestions, sc, false);
+  QuickSort::sort(suggestions, nsuggestions, sc);
 
   out->print("Did you mean any of the following?");
   for (size_t i = 0; i < nsuggestions; i++) {

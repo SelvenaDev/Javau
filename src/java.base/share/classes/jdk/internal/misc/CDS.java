@@ -43,42 +43,74 @@ import java.util.jar.JarFile;
 import java.util.stream.Stream;
 
 import jdk.internal.access.SharedSecrets;
+import jdk.internal.util.StaticProperty;
 
 public class CDS {
-    private static final boolean isDumpingClassList;
-    private static final boolean isDumpingArchive;
-    private static final boolean isSharingEnabled;
-    static {
-        isDumpingClassList = isDumpingClassList0();
-        isDumpingArchive = isDumpingArchive0();
-        isSharingEnabled = isSharingEnabled0();
-    }
+    // Must be in sync with cdsConfig.hpp
+    private static final int IS_DUMPING_ARCHIVE              = 1 << 0;
+    private static final int IS_DUMPING_METHOD_HANDLES       = 1 << 1;
+    private static final int IS_DUMPING_STATIC_ARCHIVE       = 1 << 2;
+    private static final int IS_LOGGING_LAMBDA_FORM_INVOKERS = 1 << 3;
+    private static final int IS_USING_ARCHIVE                = 1 << 4;
+    private static final int configStatus = getCDSConfigStatus();
 
     /**
-      * indicator for dumping class list.
-      */
-    public static boolean isDumpingClassList() {
-        return isDumpingClassList;
+     * Should we log the use of lambda form invokers?
+     */
+    public static boolean isLoggingLambdaFormInvokers() {
+        return (configStatus & IS_LOGGING_LAMBDA_FORM_INVOKERS) != 0;
     }
 
     /**
       * Is the VM writing to a (static or dynamic) CDS archive.
       */
     public static boolean isDumpingArchive() {
-        return isDumpingArchive;
+        return (configStatus & IS_DUMPING_ARCHIVE) != 0;
     }
 
     /**
-      * Is sharing enabled.
+      * Is the VM using at least one CDS archive?
       */
-    public static boolean isSharingEnabled() {
-        return isSharingEnabled;
+    public static boolean isUsingArchive() {
+        return (configStatus & IS_USING_ARCHIVE) != 0;
     }
 
-    private static native boolean isDumpingClassList0();
-    private static native boolean isDumpingArchive0();
-    private static native boolean isSharingEnabled0();
+    /**
+      * Is dumping static archive.
+      */
+    public static boolean isDumpingStaticArchive() {
+        return (configStatus & IS_DUMPING_STATIC_ARCHIVE) != 0;
+    }
+
+    public static boolean isSingleThreadVM() {
+        return isDumpingStaticArchive();
+    }
+
+    private static native int getCDSConfigStatus();
     private static native void logLambdaFormInvoker(String line);
+
+
+    // Used only when dumping static archive to keep weak references alive to
+    // ensure that Soft/Weak Reference objects can be reliably archived.
+    private static ArrayList<Object> keepAliveList;
+
+    public static void keepAlive(Object s) {
+        assert isSingleThreadVM(); // no need for synchronization
+        assert isDumpingStaticArchive();
+        if (keepAliveList == null) {
+            keepAliveList = new ArrayList<>();
+        }
+        keepAliveList.add(s);
+    }
+
+    // This is called by native JVM code at the very end of Java execution before
+    // dumping the static archive.
+    // It collects the objects from keepAliveList so that they can be easily processed
+    // by the native JVM code to check that any Reference objects that need special
+    // clean up must have been registed with keepAlive()
+    private static Object[] getKeepAliveObjects() {
+        return keepAliveList.toArray();
+    }
 
     /**
      * Initialize archived static fields in the given Class using archived
@@ -107,8 +139,8 @@ public class CDS {
     /**
      * log lambda form invoker holder, name and method type
      */
-    public static void traceLambdaFormInvoker(String prefix, String holder, String name, String type) {
-        if (isDumpingClassList) {
+    public static void logLambdaFormInvoker(String prefix, String holder, String name, String type) {
+        if (isLoggingLambdaFormInvokers()) {
             logLambdaFormInvoker(prefix + " " + holder + " " + name + " " + type);
         }
     }
@@ -116,8 +148,8 @@ public class CDS {
     /**
       * log species
       */
-    public static void traceSpeciesType(String prefix, String cn) {
-        if (isDumpingClassList) {
+    public static void logSpeciesType(String prefix, String cn) {
+        if (isLoggingLambdaFormInvokers()) {
             logLambdaFormInvoker(prefix + " " + cn);
         }
     }
@@ -276,7 +308,7 @@ public class CDS {
                 listFile.delete();
             }
             dumpClassList(listFileName);
-            String jdkHome = System.getProperty("java.home");
+            String jdkHome = StaticProperty.javaHome();
             String classPath = System.getProperty("java.class.path");
             List<String> cmds = new ArrayList<String>();
             cmds.add(jdkHome + File.separator + "bin" + File.separator + "java"); // java
@@ -337,6 +369,29 @@ public class CDS {
         System.out.println("The process was attached by jcmd and dumped a " + (isStatic ? "static" : "dynamic") + " archive " + archiveFilePath);
         return archiveFilePath;
     }
+
+    /**
+     * Detects if we need to emit explicit class initialization checks in
+     * AOT-cached MethodHandles and VarHandles before accessing static fields
+     * and methods.
+     * @see jdk.internal.misc.Unsafe::shouldBeInitialized
+     *
+     * @return false only if a call to {@code ensureClassInitialized} would have
+     * no effect during the application's production run.
+     */
+    public static boolean needsClassInitBarrier(Class<?> c) {
+        if (c == null) {
+            throw new NullPointerException();
+        }
+
+        if ((configStatus & IS_DUMPING_METHOD_HANDLES) == 0) {
+            return false;
+        } else {
+            return needsClassInitBarrier0(c);
+        }
+    }
+
+    private static native boolean needsClassInitBarrier0(Class<?> c);
 
     /**
      * This class is used only by native JVM code at CDS dump time for loading
@@ -449,6 +504,49 @@ public class CDS {
             // by the C++ function 'ClassListParser::load_class_from_source()'.
             assert getParent() == getSystemClassLoader();
             return defineClass(name, bytes, 0, bytes.length);
+        }
+    }
+
+    /**
+     * This class is used only by native JVM code to spawn a child JVM process to assemble
+     * the AOT cache. <code>args[]</code> are passed in the <code>JAVA_TOOL_OPTIONS</code>
+     * environment variable.
+     */
+    private static class ProcessLauncher {
+        static int execWithJavaToolOptions(String javaLauncher, String args[]) throws IOException, InterruptedException {
+            ProcessBuilder pb = new ProcessBuilder().inheritIO().command(javaLauncher);
+            StringBuilder sb = new StringBuilder();
+
+            // Encode the args as described in
+            // https://docs.oracle.com/en/java/javase/24/docs/specs/jvmti.html#tooloptions
+            String prefix = "";
+            for (String arg : args) {
+                sb.append(prefix);
+
+                for (int i = 0; i < arg.length(); i++) {
+                    char c = arg.charAt(i);
+                    if (c == '"' || Character.isWhitespace(c)) {
+                        sb.append('\'');
+                        sb.append(c);
+                        sb.append('\'');
+                    } else if (c == '\'') {
+                        sb.append('"');
+                        sb.append(c);
+                        sb.append('"');
+                    } else {
+                        sb.append(c);
+                    }
+                }
+
+                prefix = " ";
+            }
+
+            Map<String, String> env = pb.environment();
+            env.put("JAVA_TOOL_OPTIONS", sb.toString());
+            env.remove("_JAVA_OPTIONS");
+            env.remove("CLASSPATH");
+            Process process = pb.start();
+            return process.waitFor();
         }
     }
 }

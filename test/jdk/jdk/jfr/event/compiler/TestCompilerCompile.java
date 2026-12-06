@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2013, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -39,7 +39,7 @@ import jdk.test.whitebox.WhiteBox;
 
 /**
  * @test
- * @key jfr
+ * @requires vm.flagless
  * @requires vm.hasJFR
  * @requires vm.compMode == "Xmixed"
  * @library /test/lib
@@ -48,6 +48,7 @@ import jdk.test.whitebox.WhiteBox;
  * @run main/othervm -Xbootclasspath/a:.
  *     -XX:+UnlockDiagnosticVMOptions -XX:+WhiteBoxAPI
  *     -XX:CompileOnly=jdk.jfr.event.compiler.TestCompilerCompile::dummyMethod,jdk.jfr.event.compiler.TestCompilerCompile::doTest
+ *     -XX:CompileCommand=MemStat,*.*
  *     jdk.jfr.event.compiler.TestCompilerCompile
  */
 public class TestCompilerCompile {
@@ -138,5 +139,6 @@ public class TestCompilerCompile {
         Events.assertField(event, "inlinedBytes").atLeast(0L);
         Events.assertField(event, "codeSize").atLeast(0L);
         Events.assertField(event, "isOsr");
+        Events.assertField(event, "arenaBytes").atLeast(1024L);
     }
 }

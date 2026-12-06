@@ -36,14 +36,11 @@ import com.sun.net.httpserver.*;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.*;
 import java.util.concurrent.*;
 import java.util.logging.*;
 import java.io.*;
 import java.net.*;
-import java.security.*;
-import java.security.cert.*;
-import javax.net.ssl.*;
+
 import jdk.test.lib.net.URIBuilder;
 
 import static jdk.test.lib.Utils.createTempFileOfSize;

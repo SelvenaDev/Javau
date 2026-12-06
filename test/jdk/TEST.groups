@@ -97,7 +97,8 @@ tier3_part1 = \
     :jdk_rmi \
     :jdk_svc \
     -:jdk_svc_sanity \
-    -:svc_tools
+    -:svc_tools \
+    :jdk_since_checks
 
 # The jpackage tests on Windows require permissions that aren't always present
 tier3_jpackage = \
@@ -264,7 +265,7 @@ jdk_security = \
 # Tests in this group are manual as they depend on external infra
 # and may fail with external reasons, for instance - change in CA test portal.
 jdk_security_infra = \
-    security/infra/java/security/cert/CertPathValidator/certification
+    security/infra
 
 jdk_text = \
     java/text \
@@ -272,6 +273,7 @@ jdk_text = \
 
 jdk_management = \
     java/lang/management \
+    jdk/management \
     com/sun/management \
     sun/management \
     jdk/internal/agent
@@ -297,6 +299,7 @@ jdk_launcher = \
 jdk_loom = \
     com/sun/management/HotSpotDiagnosticMXBean \
     com/sun/management/ThreadMXBean \
+    jdk/management/VirtualThreadSchedulerMXBean \
     java/lang/Thread \
     java/lang/ThreadGroup \
     java/lang/management/ThreadMXBean \
@@ -429,8 +432,7 @@ jdk_imageio = \
     javax/imageio
 
 jdk_accessibility = \
-    javax/accessibility \
-    com/sun/java/accessibility
+    javax/accessibility
 
 jfc_demo = \
      demo/jfc
@@ -553,6 +555,7 @@ jdk_jfr_sanity = \
     jdk/jfr/event/gc/collection/TestGCWithFasttime.java \
     jdk/jfr/event/gc/configuration/TestGCConfigurationEvent.java \
     jdk/jfr/event/metadata/TestDefaultConfigurations.java \
+    jdk/jfr/event/oldobject/TestDFSWithSmallStack.java \
     jdk/jfr/startupargs/TestDumpOnExit.java \
     jdk/jfr/api/consumer/recordingstream/TestBasics.java
 
@@ -621,19 +624,19 @@ jdk_core_manual_no_input = \
     javax/net/ssl/compatibility/BasicConnectTest.java \
     javax/net/ssl/compatibility/HrrTest.java \
     javax/net/ssl/compatibility/SniTest.java \
-    jdk/nio/zipfs/TestLocOffsetFromZip64EF.java \
     jdk/nio/zipfs/LargeCompressedEntrySizeTest.java \
     java/util/ArrayList/Bug8146568.java \
     java/util/Vector/Bug8148174.java \
     com/sun/net/httpserver/simpleserver/CommandLinePortNotSpecifiedTest.java \
-    com/sun/net/httpserver/simpleserver/jwebserver/CommandLinePortNotSpecifiedTest.java
+    com/sun/net/httpserver/simpleserver/jwebserver/CommandLinePortNotSpecifiedTest.java \
+    com/sun/net/httpserver/simpleserver/DocRootDirPermissionsWinTest.java \
+    javax/xml/jaxp/datatype/8033980/GregorianCalAndDurSerDataUtil.java \
+    java/util/zip/ZipFile/CenSizeMaximum.java
 
 jdk_security_manual_no_input = \
     :jdk_security_infra \
     com/sun/crypto/provider/Cipher/AEAD/GCMIncrementByte4.java \
     com/sun/crypto/provider/Cipher/AEAD/GCMIncrementDirect4.java \
-    sun/security/provider/PolicyFile/GrantAllPermToExtWhenNoPolicy.java \
-    sun/security/provider/PolicyParser/PrincipalExpansionError.java \
     sun/security/smartcardio/TestChannel.java \
     sun/security/smartcardio/TestConnect.java \
     sun/security/smartcardio/TestConnectAgain.java \
@@ -644,18 +647,20 @@ jdk_security_manual_no_input = \
     sun/security/smartcardio/TestMultiplePresent.java \
     sun/security/smartcardio/TestPresent.java \
     sun/security/smartcardio/TestTransmit.java \
-    sun/security/tools/jarsigner/compatibility/Compatibility.java
+    sun/security/tools/jarsigner/compatibility/Compatibility.java \
+    sun/security/tools/keytool/ListKeyChainStore.java
 
 jdk_core_manual_interactive = \
     com/sun/jndi/dns/Test6991580.java \
     java/util/TimeZone/DefaultTimeZoneTest.java \
     java/nio/MappedByteBuffer/PmemTest.java \
     java/rmi/registry/nonLocalRegistry/NonLocalRegistryTest.java \
-    java/rmi/registry/nonLocalRegistry/NonLocalSkeletonTest.java
+    java/rmi/registry/nonLocalRegistry/NonLocalSkeletonTest.java \
+    java/foreign/TestMatrix.java \
+    java/nio/channels/FileChannel/BlockDeviceSize.java
 
 jdk_security_manual_interactive = \
     sun/security/tools/keytool/i18n.java \
-    java/security/Policy/Root/Root.java \
     com/sun/security/auth/callback/TextCallbackHandler/Password.java \
     sun/security/krb5/config/native/TestDynamicStore.java
 
@@ -668,3 +673,7 @@ jdk_containers_extended = \
 jdk_core_no_security = \
    :jdk_core \
    -:jdk_security
+
+# Set of tests for `@since` checks in source code documentation
+jdk_since_checks = \
+   tools/sincechecker/

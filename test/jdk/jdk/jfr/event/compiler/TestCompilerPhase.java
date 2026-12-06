@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2013, 2022, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2013, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -35,7 +35,7 @@ import jdk.test.whitebox.WhiteBox;
 
 /**
  * @test
- * @key jfr
+ * @requires vm.flagless
  * @requires vm.hasJFR
  * @requires vm.compMode!="Xint" & vm.flavor == "server" & (vm.opt.TieredStopAtLevel == 4 | vm.opt.TieredStopAtLevel == null)
  * @library /test/lib
@@ -79,7 +79,7 @@ public class TestCompilerPhase {
             System.out.println("Event:" + event);
             Events.assertField(event, "phase").notEmpty();
             Events.assertField(event, "compileId").atLeast(0);
-            Events.assertField(event, "phaseLevel").atLeast((short)0).atMost((short)4);
+            Events.assertField(event, "phaseLevel").atLeast((short)0).atMost((short)5);
             Events.assertEventThread(event);
         }
     }

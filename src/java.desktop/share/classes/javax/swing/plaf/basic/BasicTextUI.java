@@ -2614,18 +2614,21 @@ public abstract class BasicTextUI extends TextUI implements ViewFactory {
                     if (ic != null) {
                         ic.endComposition();
                     }
-                    Reader r = importFlavor.getReaderForText(t);
 
-                    if (modeBetween) {
-                        Caret caret = c.getCaret();
-                        if (caret instanceof DefaultCaret) {
-                            ((DefaultCaret)caret).setDot(pos, dropBias);
-                        } else {
-                            c.setCaretPosition(pos);
+                    // Use try-with-resource logic to close stream after use
+                    try (Reader r = importFlavor.getReaderForText(t)) {
+
+                        if (modeBetween) {
+                            Caret caret = c.getCaret();
+                            if (caret instanceof DefaultCaret) {
+                                ((DefaultCaret) caret).setDot(pos, dropBias);
+                            } else {
+                                c.setCaretPosition(pos);
+                            }
                         }
-                    }
 
-                    handleReaderImport(r, c, useRead);
+                        handleReaderImport(r, c, useRead);
+                    }
 
                     if (isDrop) {
                         c.requestFocus();

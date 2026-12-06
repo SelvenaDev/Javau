@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2005, 2022, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2005, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -57,11 +57,9 @@ public:
   // index of another entry in the table.
   static const int CPCACHE_INDEX_MANGLE_VALUE = 1000000;
 
-  // This function is used to encode an index to differentiate it from a
-  // constant pool index.  It assumes it is being called with a cpCache index
-  // (that is less than 0).
-  static int encode_cpcache_index(int index) {
-    assert(index < 0, "Unexpected non-negative cpCache index");
+  // This function is used to encode an invokedynamic index to differentiate it from a
+  // constant pool index.
+  static int encode_indy_index(int index) {
     return index + CPCACHE_INDEX_MANGLE_VALUE;
   }
 };
@@ -93,10 +91,7 @@ class ResolutionErrorEntry : public CHeapObj<mtClass> {
   ~ResolutionErrorEntry();
 
   // The incoming nest host error message is already in the C-Heap.
-  void set_nest_host_error(const char* message) {
-    _nest_host_error = message;
-  }
-
+  void set_nest_host_error(const char* message);
 
   Symbol*            error() const              { return _error; }
   const char*        message() const            { return _message; }

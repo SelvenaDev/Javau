@@ -85,7 +85,7 @@ public class ShutdownNow implements HttpServerAdapters {
     }
     static final Random RANDOM = RandomFactory.getRandom();
 
-    SSLContext sslContext;
+    private static final SSLContext sslContext = SimpleSSLContext.findSSLContext();
     HttpTestServer httpTestServer;        // HTTP/1.1    [ 4 servers ]
     HttpTestServer httpsTestServer;       // HTTPS/1.1
     HttpTestServer http2TestServer;       // HTTP/2 ( h2c )
@@ -204,10 +204,14 @@ public class ShutdownNow implements HttpServerAdapters {
         } finally {
             if (client.awaitTermination(Duration.ofMillis(Utils.adjustTimeout(1000)))) {
                 out.println("Client terminated within expected delay");
+                assertTrue(client.isTerminated());
             } else {
-                throw new AssertionError("client still running");
+                client = null;
+                var error = TRACKER.check(500);
+                if (error != null) throw error;
+                throw new AssertionError("client was still running, but exited after further delay: "
+                        + "timeout should be adjusted");
             }
-            assertTrue(client.isTerminated());
         }
     }
 
@@ -266,10 +270,14 @@ public class ShutdownNow implements HttpServerAdapters {
        } finally {
             if (client.awaitTermination(Duration.ofMillis(Utils.adjustTimeout(1000)))) {
                 out.println("Client terminated within expected delay");
+                assertTrue(client.isTerminated());
             } else {
-                throw new AssertionError("client still running");
+                client = null;
+                var error = TRACKER.check(500);
+                if (error != null) throw error;
+                throw new AssertionError("client was still running, but exited after further delay: "
+                        + "timeout should be adjusted");
             }
-            assertTrue(client.isTerminated());
         }
     }
 
@@ -278,10 +286,6 @@ public class ShutdownNow implements HttpServerAdapters {
     @BeforeTest
     public void setup() throws Exception {
         out.println("\n**** Setup ****\n");
-        sslContext = new SimpleSSLContext().get();
-        if (sslContext == null)
-            throw new AssertionError("Unexpected null sslContext");
-
         httpTestServer = HttpTestServer.create(HTTP_1_1);
         httpTestServer.addHandler(new ServerRequestHandler(), "/http1/exec/");
         httpURI = "http://" + httpTestServer.serverAuthority() + "/http1/exec/retry";

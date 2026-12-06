@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2000, 2022, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2000, 2026, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -39,11 +39,12 @@ import java.io.ObjectInputStream;
 import java.io.OutputStream;
 import java.security.*;
 import javax.security.auth.Subject;
-import javax.security.auth.kerberos.ServicePermission;
 import javax.security.auth.kerberos.KerberosCredMessage;
 import javax.security.auth.kerberos.KerberosPrincipal;
 import javax.security.auth.kerberos.KerberosTicket;
 import sun.security.krb5.internal.AuthorizationData;
+
+import static sun.security.krb5.internal.Krb5.DEBUG;
 
 /**
  * Implements the mechanism specific context class for the Kerberos v5
@@ -123,7 +124,6 @@ class Krb5Context implements GSSContextSpi {
     private Credentials serviceCreds;
     private KrbApReq apReq;
     private final GSSCaller caller;
-    private static final boolean DEBUG = Krb5Util.DEBUG;
 
     /**
      * Constructor for Krb5Context to be called on the context initiator's
@@ -381,8 +381,8 @@ class Krb5Context implements GSSContextSpi {
     }
 
     final void resetMySequenceNumber(int seqNumber) {
-        if (DEBUG) {
-            System.out.println("Krb5Context setting mySeqNumber to: "
+        if (DEBUG != null) {
+            DEBUG.println("Krb5Context setting mySeqNumber to: "
                                + seqNumber);
         }
         synchronized (mySeqNumberLock) {
@@ -391,8 +391,8 @@ class Krb5Context implements GSSContextSpi {
     }
 
     final void resetPeerSequenceNumber(int seqNumber) {
-        if (DEBUG) {
-            System.out.println("Krb5Context setting peerSeqNumber to: "
+        if (DEBUG != null) {
+            DEBUG.println("Krb5Context setting peerSeqNumber to: "
                                + seqNumber);
         }
         synchronized (peerSeqNumberLock) {
@@ -536,8 +536,8 @@ class Krb5Context implements GSSContextSpi {
         // We will only try constrained delegation once (if necessary).
         if (!isConstrainedDelegationTried) {
             if (delegatedCred == null) {
-                if (DEBUG) {
-                    System.out.println(">>> Constrained deleg from " + caller);
+                if (DEBUG != null) {
+                    DEBUG.println(">>> Constrained deleg from " + caller);
                 }
                 // The constrained delegation part. The acceptor needs to have
                 // isInitiator=true in order to get a TGT, either earlier at
@@ -595,8 +595,8 @@ class Krb5Context implements GSSContextSpi {
             byte[] retVal = null;
             InitialToken token = null;
             int errorCode = GSSException.FAILURE;
-            if (DEBUG) {
-                System.out.println("Entered Krb5Context.initSecContext with " +
+            if (DEBUG != null) {
+                DEBUG.println("Entered Krb5Context.initSecContext with " +
                                    "state=" + printState(state));
             }
             if (!isInitiator()) {
@@ -630,8 +630,6 @@ class Krb5Context implements GSSContextSpi {
                         tgt = proxyCreds.self.getKrb5Credentials();
                     }
 
-                    checkPermission(peerName.getKrb5PrincipalName().getName(),
-                                    "initiate");
                     /*
                      * If useSubjectCredsonly is true then
                      * we check whether we already have the ticket
@@ -640,36 +638,24 @@ class Krb5Context implements GSSContextSpi {
 
                     if (GSSUtil.useSubjectCredsOnly(caller)) {
                         KerberosTicket kerbTicket = null;
-                        try {
-                           // get service ticket from caller's subject
-                           @SuppressWarnings("removal")
-                           var tmp = AccessController.doPrivilegedWithCombiner(
-                                new PrivilegedExceptionAction<KerberosTicket>() {
-                                public KerberosTicket run() throws Exception {
-                                    // XXX to be cleaned
-                                    // highly consider just calling:
-                                    // Subject.getSubject
-                                    // SubjectComber.find
-                                    // instead of Krb5Util.getServiceTicket
-                                    return Krb5Util.getServiceTicket(
-                                        GSSCaller.CALLER_UNKNOWN,
-                                        // since it's useSubjectCredsOnly here,
-                                        // don't worry about the null
-                                        proxyCreds == null ?
-                                            myName.getKrb5PrincipalName().getName():
-                                            proxyCreds.getName().getKrb5PrincipalName().getName(),
-                                        peerName.getKrb5PrincipalName().getName());
-                                }});
-                            kerbTicket = tmp;
-                        } catch (PrivilegedActionException e) {
-                            if (DEBUG) {
-                                System.out.println("Attempt to obtain service"
-                                        + " ticket from the subject failed!");
-                            }
-                        }
+                        // get service ticket from caller's subject
+                        // XXX to be cleaned
+                        // highly consider just calling:
+                        // Subject.getSubject
+                        // SubjectComber.find
+                        // instead of Krb5Util.getServiceTicket
+                        kerbTicket = Krb5Util.getServiceTicket(
+                            GSSCaller.CALLER_UNKNOWN,
+                            // since it's useSubjectCredsOnly here,
+                            // don't worry about the null
+                            proxyCreds == null ?
+                                myName.getKrb5PrincipalName().getName():
+                                proxyCreds.getName().getKrb5PrincipalName().getName(),
+                            peerName.getKrb5PrincipalName().getName());
+
                         if (kerbTicket != null) {
-                            if (DEBUG) {
-                                System.out.println("Found service ticket in " +
+                            if (DEBUG != null) {
+                                DEBUG.println("Found service ticket in " +
                                                    "the subject" +
                                                    kerbTicket);
                             }
@@ -683,8 +669,8 @@ class Krb5Context implements GSSContextSpi {
                     if (serviceCreds == null) {
                         // either we did not find the serviceCreds in the
                         // Subject or useSubjectCreds is false
-                        if (DEBUG) {
-                            System.out.println("Service ticket not found in " +
+                        if (DEBUG != null) {
+                            DEBUG.println("Service ticket not found in " +
                                                "the subject");
                         }
                         // Get Service ticket using the Kerberos protocols
@@ -700,10 +686,7 @@ class Krb5Context implements GSSContextSpi {
                                     tgt);
                         }
                         if (GSSUtil.useSubjectCredsOnly(caller)) {
-                            @SuppressWarnings("removal")
-                            final Subject subject =
-                                AccessController.doPrivilegedWithCombiner(
-                                        (PrivilegedAction<Subject>) Subject::current);
+                            Subject subject = Subject.current();
                             if (subject != null &&
                                 !subject.isReadOnly()) {
                                 /*
@@ -713,18 +696,13 @@ class Krb5Context implements GSSContextSpi {
                                  * successfully established; however it is easier
                                  * to do it here and there is no harm.
                                  */
-                                final KerberosTicket kt =
+                                KerberosTicket kt =
                                         Krb5Util.credsToTicket(serviceCreds);
-                                @SuppressWarnings("removal")
-                                var dummy = AccessController.doPrivileged (
-                                        (PrivilegedAction<Void>) () -> {
-                                          subject.getPrivateCredentials().add(kt);
-                                          return null;
-                                        });
+                                subject.getPrivateCredentials().add(kt);
                             } else {
                                 // log it for debugging purpose
-                                if (DEBUG) {
-                                    System.out.println("Subject is " +
+                                if (DEBUG != null) {
+                                    DEBUG.println("Subject is " +
                                         "readOnly;Kerberos Service "+
                                         "ticket not stored");
                                 }
@@ -740,8 +718,8 @@ class Krb5Context implements GSSContextSpi {
                     if (!getMutualAuthState()) {
                         state = STATE_DONE;
                     }
-                    if (DEBUG) {
-                        System.out.println("Created InitSecContextToken:\n"+
+                    if (DEBUG != null) {
+                        DEBUG.println("Created InitSecContextToken:\n"+
                             new HexDumpEncoder().encodeBuffer(retVal));
                     }
                 } else if (state == STATE_IN_PROCESS) {
@@ -752,12 +730,12 @@ class Krb5Context implements GSSContextSpi {
                     state = STATE_DONE;
                 } else {
                     // XXX Use logging API?
-                    if (DEBUG) {
-                        System.out.println(state);
+                    if (DEBUG != null) {
+                        DEBUG.println("state is " + state);
                     }
                 }
             } catch (KrbException e) {
-                if (DEBUG) {
+                if (DEBUG != null) {
                     e.printStackTrace();
                 }
                 GSSException gssException =
@@ -794,8 +772,8 @@ class Krb5Context implements GSSContextSpi {
 
         byte[] retVal = null;
 
-        if (DEBUG) {
-            System.out.println("Entered Krb5Context.acceptSecContext with " +
+        if (DEBUG != null) {
+            DEBUG.println("Entered Krb5Context.acceptSecContext with " +
                                "state=" +  printState(state));
         }
 
@@ -815,11 +793,6 @@ class Krb5Context implements GSSContextSpi {
                 }
                 myName = (Krb5NameElement) myCred.getName();
 
-                // If there is already a bound name, check now
-                if (myName != null) {
-                    Krb5MechFactory.checkAcceptCredPermission(myName, myName);
-                }
-
                 InitSecContextToken token = new InitSecContextToken(this,
                                                     (Krb5AcceptCredential) myCred, is);
                 PrincipalName clientName = token.getKrbApReq().getClient();
@@ -829,7 +802,6 @@ class Krb5Context implements GSSContextSpi {
                 if (myName == null) {
                     myName = Krb5NameElement.getInstance(
                         token.getKrbApReq().getCreds().getServer());
-                    Krb5MechFactory.checkAcceptCredPermission(myName, myName);
                 }
 
                 if (getMutualAuthState()) {
@@ -841,8 +813,8 @@ class Krb5Context implements GSSContextSpi {
                 state = STATE_DONE;
             } else  {
                 // XXX Use logging API?
-                if (DEBUG) {
-                    System.out.println(state);
+                if (DEBUG != null) {
+                    DEBUG.println("state is " + state);
                 }
             }
         } catch (KrbException e) {
@@ -851,8 +823,8 @@ class Krb5Context implements GSSContextSpi {
             gssException.initCause(e);
             throw gssException;
         } catch (IOException e) {
-            if (DEBUG) {
-                e.printStackTrace();
+            if (DEBUG != null) {
+                e.printStackTrace(DEBUG.getPrintStream());
             }
             GSSException gssException =
                 new GSSException(GSSException.FAILURE, -1, e.getMessage());
@@ -917,45 +889,12 @@ class Krb5Context implements GSSContextSpi {
                         new WrapToken_v2(this, msgProp, inBuf, offset, len);
                 encToken = token.encode();
             }
-            if (DEBUG) {
-                System.out.println("Krb5Context.wrap: token=["
+            if (DEBUG != null) {
+                DEBUG.println("Krb5Context.wrap: token=["
                                    + getHexBytes(encToken, 0, encToken.length)
                                    + "]");
             }
             return encToken;
-        } catch (IOException e) {
-            GSSException gssException =
-                new GSSException(GSSException.FAILURE, -1, e.getMessage());
-            gssException.initCause(e);
-            throw gssException;
-        }
-    }
-
-    public final int wrap(byte[] inBuf, int inOffset, int len,
-                          byte[] outBuf, int outOffset,
-                          MessageProp msgProp) throws GSSException {
-
-        if (state != STATE_DONE)
-            throw new GSSException(GSSException.NO_CONTEXT, -1,
-                                   "Wrap called in invalid state!");
-
-        int retVal = 0;
-        try {
-            if (cipherHelper.getProto() == 0) {
-                WrapToken token =
-                        new WrapToken(this, msgProp, inBuf, inOffset, len);
-                retVal = token.encode(outBuf, outOffset);
-            } else if (cipherHelper.getProto() == 1) {
-                WrapToken_v2 token =
-                        new WrapToken_v2(this, msgProp, inBuf, inOffset, len);
-                retVal = token.encode(outBuf, outOffset);
-            }
-            if (DEBUG) {
-                System.out.println("Krb5Context.wrap: token=["
-                                   + getHexBytes(outBuf, outOffset, retVal)
-                                   + "]");
-            }
-            return retVal;
         } catch (IOException e) {
             GSSException gssException =
                 new GSSException(GSSException.FAILURE, -1, e.getMessage());
@@ -978,14 +917,14 @@ class Krb5Context implements GSSContextSpi {
                 WrapToken token =
                         new WrapToken(this, msgProp, inBuf, offset, len);
                 token.encode(os);
-                if (DEBUG) {
+                if (DEBUG != null) {
                     encToken = token.encode();
                 }
             } else if (cipherHelper.getProto() == 1) {
                 WrapToken_v2 token =
                         new WrapToken_v2(this, msgProp, inBuf, offset, len);
                 token.encode(os);
-                if (DEBUG) {
+                if (DEBUG != null) {
                     encToken = token.encode();
                 }
             }
@@ -996,8 +935,8 @@ class Krb5Context implements GSSContextSpi {
             throw gssException;
         }
 
-        if (DEBUG) {
-            System.out.println("Krb5Context.wrap: token=["
+        if (DEBUG != null) {
+            DEBUG.println("Krb5Context.wrap: token=["
                         + getHexBytes(encToken, 0, encToken.length)
                         + "]");
         }
@@ -1021,78 +960,34 @@ class Krb5Context implements GSSContextSpi {
 
     public final byte[] unwrap(byte[] inBuf, int offset, int len,
                                MessageProp msgProp)
-        throws GSSException {
+            throws GSSException {
 
-            if (DEBUG) {
-                System.out.println("Krb5Context.unwrap: token=["
-                                   + getHexBytes(inBuf, offset, len)
-                                   + "]");
-            }
-
-            if (state != STATE_DONE) {
-                throw new GSSException(GSSException.NO_CONTEXT, -1,
-                                       " Unwrap called in invalid state!");
-            }
-
-            byte[] data = null;
-            if (cipherHelper.getProto() == 0) {
-                WrapToken token =
-                        new WrapToken(this, inBuf, offset, len, msgProp);
-                data = token.getData();
-                setSequencingAndReplayProps(token, msgProp);
-            } else if (cipherHelper.getProto() == 1) {
-                WrapToken_v2 token =
-                        new WrapToken_v2(this, inBuf, offset, len, msgProp);
-                data = token.getData();
-                setSequencingAndReplayProps(token, msgProp);
-            }
-
-            return data;
+        if (DEBUG != null) {
+            DEBUG.println("Krb5Context.unwrap: token=["
+                    + getHexBytes(inBuf, offset, len)
+                    + "]");
         }
 
-    public final int unwrap(byte[] inBuf, int inOffset, int len,
-                             byte[] outBuf, int outOffset,
-                             MessageProp msgProp) throws GSSException {
-
-        if (state != STATE_DONE)
+        if (state != STATE_DONE) {
             throw new GSSException(GSSException.NO_CONTEXT, -1,
-                                   "Unwrap called in invalid state!");
+                    " Unwrap called in invalid state!");
+        }
 
+        byte[] data = null;
         if (cipherHelper.getProto() == 0) {
             WrapToken token =
-                        new WrapToken(this, inBuf, inOffset, len, msgProp);
-            len = token.getData(outBuf, outOffset);
+                    new WrapToken(this, inBuf, offset, len, msgProp);
+            data = token.getData();
             setSequencingAndReplayProps(token, msgProp);
         } else if (cipherHelper.getProto() == 1) {
             WrapToken_v2 token =
-                        new WrapToken_v2(this, inBuf, inOffset, len, msgProp);
-            len = token.getData(outBuf, outOffset);
+                    new WrapToken_v2(this, inBuf, offset, len, msgProp);
+            data = token.getData();
             setSequencingAndReplayProps(token, msgProp);
         }
-        return len;
+
+        return data;
     }
-
-    public final int unwrap(InputStream is,
-                            byte[] outBuf, int outOffset,
-                            MessageProp msgProp) throws GSSException {
-
-        if (state != STATE_DONE)
-            throw new GSSException(GSSException.NO_CONTEXT, -1,
-                                   "Unwrap called in invalid state!");
-
-        int len = 0;
-        if (cipherHelper.getProto() == 0) {
-            WrapToken token = new WrapToken(this, is, msgProp);
-            len = token.getData(outBuf, outOffset);
-            setSequencingAndReplayProps(token, msgProp);
-        } else if (cipherHelper.getProto() == 1) {
-            WrapToken_v2 token = new WrapToken_v2(this, is, msgProp);
-            len = token.getData(outBuf, outOffset);
-            setSequencingAndReplayProps(token, msgProp);
-        }
-        return len;
-    }
-
 
     public final void unwrap(InputStream is, OutputStream os,
                              MessageProp msgProp) throws GSSException {
@@ -1146,31 +1041,6 @@ class Krb5Context implements GSSContextSpi {
                 throw gssException;
             }
         }
-
-    private int getMIC(byte[] inMsg, int offset, int len,
-                       byte[] outBuf, int outOffset,
-                       MessageProp msgProp)
-        throws GSSException {
-
-        int retVal = 0;
-        try {
-            if (cipherHelper.getProto() == 0) {
-                MicToken token =
-                        new MicToken(this, msgProp, inMsg, offset, len);
-                retVal = token.encode(outBuf, outOffset);
-            } else if (cipherHelper.getProto() == 1) {
-                MicToken_v2 token =
-                        new MicToken_v2(this, msgProp, inMsg, offset, len);
-                retVal = token.encode(outBuf, outOffset);
-            }
-            return retVal;
-        } catch (IOException e) {
-            GSSException gssException =
-                new GSSException(GSSException.FAILURE, -1, e.getMessage());
-            gssException.initCause(e);
-            throw gssException;
-        }
-    }
 
     /*
      * Checksum calculation requires a byte[]. Hence, might as well pass
@@ -1318,16 +1188,6 @@ class Krb5Context implements GSSContextSpi {
         if (replayDetState || sequenceDetState) {
             int seqNum = token.getSequenceNumber();
             peerTokenTracker.getProps(seqNum, prop);
-        }
-    }
-
-    private void checkPermission(String principal, String action) {
-        @SuppressWarnings("removal")
-        SecurityManager sm = System.getSecurityManager();
-        if (sm != null) {
-            ServicePermission perm =
-                new ServicePermission(principal, action);
-            sm.checkPermission(perm);
         }
     }
 

@@ -1423,7 +1423,7 @@ public class Http2TestServerConnection {
     // simplified output headers class. really just a type safe container
     // for the hashmap.
 
-    static class ResponseHeaders extends Http2Frame {
+    public static class ResponseHeaders extends Http2Frame {
         final HttpHeaders headers;
         final BiPredicate<CharSequence, CharSequence> insertionPolicy;
 

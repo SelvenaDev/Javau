@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2020, 2025, Oracle and/or its affiliates. All rights reserved.
  * Copyright (c) 2020 SAP SE. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
@@ -22,7 +22,6 @@
  * questions.
  */
 
-#include "precompiled.hpp"
 #include "runtime/interfaceSupport.inline.hpp"
 #include "runtime/safefetch.hpp"
 #include "runtime/vmOperations.hpp"
@@ -47,7 +46,7 @@ static intptr_t* const  good_addressN = dataN + 1;
 static int* const       good_address32 = data32 + 1;
 
 
-void test_safefetchN_positive() {
+static void test_safefetchN_positive() {
   intptr_t a = SafeFetchN(good_addressN, 1);
   ASSERT_EQ(patternN, a);
 }

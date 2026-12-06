@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1998, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 1998, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -22,7 +22,6 @@
  *
  */
 
-#include "precompiled.hpp"
 #include "ci/ciMethodData.hpp"
 #include "compiler/compileLog.hpp"
 #include "gc/shared/barrierSet.hpp"
@@ -42,10 +41,13 @@
 #include "opto/movenode.hpp"
 #include "opto/mulnode.hpp"
 #include "opto/opaquenode.hpp"
+#include "opto/opcodes.hpp"
+#include "opto/predicates.hpp"
 #include "opto/rootnode.hpp"
 #include "opto/runtime.hpp"
-#include "opto/superword.hpp"
+#include "opto/vectorization.hpp"
 #include "runtime/sharedRuntime.hpp"
+#include "utilities/checkedCast.hpp"
 #include "utilities/powerOfTwo.hpp"
 
 //=============================================================================
@@ -167,15 +169,15 @@ Node *PhaseIdealLoop::get_early_ctrl_for_expensive(Node *n, Node* earliest) {
     return earliest;
   }
 
-  while (1) {
-    Node *next = ctl;
-    // Moving the node out of a loop on the projection of a If
-    // confuses loop predication. So once we hit a Loop in a If branch
+  while (true) {
+    Node* next = ctl;
+    // Moving the node out of a loop on the projection of an If
+    // confuses Loop Predication. So, once we hit a loop in an If branch
     // that doesn't branch to an UNC, we stop. The code that process
     // expensive nodes will notice the loop and skip over it to try to
     // move the node further up.
     if (ctl->is_CountedLoop() && ctl->in(1) != nullptr && ctl->in(1)->in(0) != nullptr && ctl->in(1)->in(0)->is_If()) {
-      if (!ctl->in(1)->as_Proj()->is_uncommon_trap_if_pattern(Deoptimization::Reason_none)) {
+      if (!ctl->in(1)->as_Proj()->is_uncommon_trap_if_pattern()) {
         break;
       }
       next = idom(ctl->in(1)->in(0));
@@ -189,7 +191,7 @@ Node *PhaseIdealLoop::get_early_ctrl_for_expensive(Node *n, Node* earliest) {
       } else if (parent_ctl->is_CountedLoopEnd() && parent_ctl->as_CountedLoopEnd()->loopnode() != nullptr) {
         next = parent_ctl->as_CountedLoopEnd()->loopnode()->init_control();
       } else if (parent_ctl->is_If()) {
-        if (!ctl->as_Proj()->is_uncommon_trap_if_pattern(Deoptimization::Reason_none)) {
+        if (!ctl->as_Proj()->is_uncommon_trap_if_pattern()) {
           break;
         }
         assert(idom(ctl) == parent_ctl, "strange");
@@ -296,23 +298,55 @@ IdealLoopTree* PhaseIdealLoop::insert_outer_loop(IdealLoopTree* loop, LoopNode* 
   return outer_ilt;
 }
 
-// Create a skeleton strip mined outer loop: a Loop head before the
-// inner strip mined loop, a safepoint and an exit condition guarded
-// by an opaque node after the inner strip mined loop with a backedge
-// to the loop head. The inner strip mined loop is left as it is. Only
-// once loop optimizations are over, do we adjust the inner loop exit
-// condition to limit its number of iterations, set the outer loop
-// exit condition and add Phis to the outer loop head. Some loop
-// optimizations that operate on the inner strip mined loop need to be
-// aware of the outer strip mined loop: loop unswitching needs to
-// clone the outer loop as well as the inner, unrolling needs to only
-// clone the inner loop etc. No optimizations need to change the outer
-// strip mined loop as it is only a skeleton.
-IdealLoopTree* PhaseIdealLoop::create_outer_strip_mined_loop(BoolNode *test, Node *cmp, Node *init_control,
+// Create a skeleton strip mined outer loop: an OuterStripMinedLoop head before the inner strip mined CountedLoop, a
+// SafePoint on exit of the inner CountedLoopEnd and an OuterStripMinedLoopEnd test that can't constant fold until loop
+// optimizations are over. The inner strip mined loop is left as it is. Only once loop optimizations are over, do we
+// adjust the inner loop exit condition to limit its number of iterations, set the outer loop exit condition and add
+// Phis to the outer loop head. Some loop optimizations that operate on the inner strip mined loop need to be aware of
+// the outer strip mined loop: loop unswitching needs to clone the outer loop as well as the inner, unrolling needs to
+// only clone the inner loop etc. No optimizations need to change the outer strip mined loop as it is only a skeleton.
+//
+// Schematically:
+//
+// OuterStripMinedLoop -------|
+//       |                    |
+// CountedLoop ----------- |  |
+//     \- Phi (iv) -|      |  |
+//       /  \       |      |  |
+//     CmpI  AddI --|      |  |
+//       \                 |  |
+//        Bool             |  |
+//         \               |  |
+// CountedLoopEnd          |  |
+//       /  \              |  |
+// IfFalse   IfTrue--------|  |
+//      |                     |
+// SafePoint                  |
+//      |                     |
+// OuterStripMinedLoopEnd     |
+//       /   \                |
+// IfFalse   IfTrue-----------|
+//      |
+//
+//
+// As loop optimizations transform the inner loop, the outer strip mined loop stays mostly unchanged. The only exception
+// is nodes referenced from the SafePoint and sunk from the inner loop: they end up in the outer strip mined loop.
+//
+// Not adding Phis to the outer loop head from the beginning, and only adding them after loop optimizations does not
+// conform to C2's IR rules: any variable or memory slice that is mutated in a loop should have a Phi. The main
+// motivation for such a design that doesn't conform to C2's IR rules is to allow existing loop optimizations to be
+// mostly unaffected by the outer strip mined loop: the only extra step needed in most cases is to step over the
+// OuterStripMinedLoop. The main drawback is that once loop optimizations are over, an extra step is needed to finish
+// constructing the outer loop. This is handled by OuterStripMinedLoopNode::adjust_strip_mined_loop().
+//
+// Adding Phis to the outer loop is largely straightforward: there needs to be one Phi in the outer loop for every Phi
+// in the inner loop. Things may be more complicated for sunk Store nodes: there may not be any inner loop Phi left
+// after sinking for a particular memory slice but the outer loop needs a Phi. See
+// OuterStripMinedLoopNode::handle_sunk_stores_when_finishing_construction()
+IdealLoopTree* PhaseIdealLoop::create_outer_strip_mined_loop(Node* init_control,
                                                              IdealLoopTree* loop, float cl_prob, float le_fcnt,
                                                              Node*& entry_control, Node*& iffalse) {
-  Node* outer_test = _igvn.intcon(0);
-  set_ctrl(outer_test, C->root());
+  Node* outer_test = intcon(0);
   Node *orig = iffalse;
   iffalse = iffalse->clone();
   _igvn.register_new_node_with_optimizer(iffalse);
@@ -343,15 +377,11 @@ IdealLoopTree* PhaseIdealLoop::create_outer_strip_mined_loop(BoolNode *test, Nod
 
 void PhaseIdealLoop::insert_loop_limit_check_predicate(ParsePredicateSuccessProj* loop_limit_check_parse_proj,
                                                        Node* cmp_limit, Node* bol) {
+  assert(loop_limit_check_parse_proj->in(0)->is_ParsePredicate(), "must be parse predicate");
   Node* new_predicate_proj = create_new_if_for_predicate(loop_limit_check_parse_proj, nullptr,
                                                          Deoptimization::Reason_loop_limit_check,
                                                          Op_If);
   Node* iff = new_predicate_proj->in(0);
-  assert(iff->Opcode() == Op_If, "bad graph shape");
-  Node* conv = iff->in(1);
-  assert(conv->Opcode() == Op_Conv2B, "bad graph shape");
-  Node* opaq = conv->in(1);
-  assert(opaq->Opcode() == Op_Opaque1, "bad graph shape");
   cmp_limit = _igvn.register_new_node_with_optimizer(cmp_limit);
   bol = _igvn.register_new_node_with_optimizer(bol);
   set_subtree_ctrl(bol, false);
@@ -362,7 +392,7 @@ void PhaseIdealLoop::insert_loop_limit_check_predicate(ParsePredicateSuccessProj
   // for this loop
   if (TraceLoopLimitCheck) {
     tty->print_cr("Counted Loop Limit Check generated:");
-    debug_only( bol->dump(2); )
+    DEBUG_ONLY( bol->dump(2); )
   }
 #endif
 }
@@ -561,22 +591,15 @@ Node* PhaseIdealLoop::loop_nest_replace_iv(Node* iv_to_replace, Node* inner_iv, 
 void PhaseIdealLoop::add_parse_predicate(Deoptimization::DeoptReason reason, Node* inner_head, IdealLoopTree* loop,
                                          SafePointNode* sfpt) {
   if (!C->too_many_traps(reason)) {
-    Node* cont = _igvn.intcon(1);
-    Node* opaq = new Opaque1Node(C, cont);
-    _igvn.register_new_node_with_optimizer(opaq);
-    Node* bol = new Conv2BNode(opaq);
-    _igvn.register_new_node_with_optimizer(bol);
-    set_subtree_ctrl(bol, false);
-    ParsePredicateNode* iff = new ParsePredicateNode(inner_head->in(LoopNode::EntryControl), bol, reason);
-    register_control(iff, loop, inner_head->in(LoopNode::EntryControl));
-    Node* if_false = new IfFalseNode(iff);
-    register_control(if_false, _ltree_root, iff);
-    Node* if_true = new IfTrueNode(iff);
-    register_control(if_true, loop, iff);
-    C->add_parse_predicate_opaq(opaq);
+    ParsePredicateNode* parse_predicate = new ParsePredicateNode(inner_head->in(LoopNode::EntryControl), reason, &_igvn);
+    register_control(parse_predicate, loop, inner_head->in(LoopNode::EntryControl));
+    Node* if_false = new IfFalseNode(parse_predicate);
+    register_control(if_false, _ltree_root, parse_predicate);
+    Node* if_true = new IfTrueNode(parse_predicate);
+    register_control(if_true, loop, parse_predicate);
 
     int trap_request = Deoptimization::make_trap_request(reason, Deoptimization::Action_maybe_recompile);
-    address call_addr = SharedRuntime::uncommon_trap_blob()->entry_point();
+    address call_addr = OptoRuntime::uncommon_trap_blob()->entry_point();
     const TypePtr* no_memory_effects = nullptr;
     JVMState* jvms = sfpt->jvms();
     CallNode* unc = new CallStaticJavaNode(OptoRuntime::uncommon_trap_Type(), call_addr, "uncommon_trap",
@@ -629,7 +652,7 @@ static bool no_side_effect_since_safepoint(Compile* C, Node* x, Node* mem, Merge
   SafePointNode* safepoint = nullptr;
   for (DUIterator_Fast imax, i = x->fast_outs(imax); i < imax; i++) {
     Node* u = x->fast_out(i);
-    if (u->is_Phi() && u->bottom_type() == Type::MEMORY) {
+    if (u->is_memory_phi()) {
       Node* m = u->in(LoopNode::LoopBackControl);
       if (u->adr_type() == TypePtr::BOTTOM) {
         if (m->is_MergeMem() && mem->is_MergeMem()) {
@@ -875,6 +898,28 @@ bool PhaseIdealLoop::create_loop_nest(IdealLoopTree* loop, Node_List &old_new) {
     // not a loop after all
     return false;
   }
+
+  if (range_checks.size() > 0) {
+    // This transformation requires peeling one iteration. Also, if it has range checks and they are eliminated by Loop
+    // Predication, then 2 Hoisted Check Predicates are added for one range check. Finally, transforming a long range
+    // check requires extra logic to be executed before the loop is entered and for the outer loop. As a result, the
+    // transformations can't pay off for a small number of iterations: roughly, if the loop runs for 3 iterations, it's
+    // going to execute as many range checks once transformed with range checks eliminated (1 peeled iteration with
+    // range checks + 2 predicates per range checks) as it would have not transformed. It also has to pay for the extra
+    // logic on loop entry and for the outer loop.
+    loop->compute_trip_count(this);
+    if (head->is_CountedLoop() && head->as_CountedLoop()->has_exact_trip_count()) {
+      if (head->as_CountedLoop()->trip_count() <= 3) {
+        return false;
+      }
+    } else {
+      loop->compute_profile_trip_cnt(this);
+      if (!head->is_profile_trip_failed() && head->profile_trip_cnt() <= 3) {
+        return false;
+      }
+    }
+  }
+
   julong orig_iters = (julong)hi->hi_as_long() - lo->lo_as_long();
   iters_limit = checked_cast<int>(MIN2((julong)iters_limit, orig_iters));
 
@@ -956,16 +1001,14 @@ bool PhaseIdealLoop::create_loop_nest(IdealLoopTree* loop, Node_List &old_new) {
     inner_iters_actual_int = inner_iters_actual;
   }
 
-  Node* int_zero = _igvn.intcon(0);
-  set_ctrl(int_zero, C->root());
+  Node* int_zero = intcon(0);
   if (stride_con < 0) {
     inner_iters_actual_int = new SubINode(int_zero, inner_iters_actual_int);
     _igvn.register_new_node_with_optimizer(inner_iters_actual_int);
   }
 
   // Clone the iv data nodes as an integer iv
-  Node* int_stride = _igvn.intcon(stride_con);
-  set_ctrl(int_stride, C->root());
+  Node* int_stride = intcon(stride_con);
   Node* inner_phi = new PhiNode(x->in(0), TypeInt::INT);
   Node* inner_incr = new AddINode(inner_phi, int_stride);
   Node* inner_cmp = nullptr;
@@ -1077,10 +1120,18 @@ bool PhaseIdealLoop::create_loop_nest(IdealLoopTree* loop, Node_List &old_new) {
 
     if (UseLoopPredicate) {
       add_parse_predicate(Deoptimization::Reason_predicate, inner_head, outer_ilt, cloned_sfpt);
+      if (UseProfiledLoopPredicate) {
+        add_parse_predicate(Deoptimization::Reason_profile_predicate, inner_head, outer_ilt, cloned_sfpt);
+      }
     }
-    if (UseProfiledLoopPredicate) {
-      add_parse_predicate(Deoptimization::Reason_profile_predicate, inner_head, outer_ilt, cloned_sfpt);
+
+    // We only want to use the auto-vectorization check as a trap once per bci. And
+    // PhaseIdealLoop::add_parse_predicate only checks trap limits per method, so
+    // we do a custom check here.
+    if (!C->too_many_traps(cloned_sfpt->jvms()->method(), cloned_sfpt->jvms()->bci(), Deoptimization::Reason_auto_vectorization_check)) {
+      add_parse_predicate(Deoptimization::Reason_auto_vectorization_check, inner_head, outer_ilt, cloned_sfpt);
     }
+
     add_parse_predicate(Deoptimization::Reason_loop_limit_check, inner_head, outer_ilt, cloned_sfpt);
   }
 
@@ -1096,16 +1147,21 @@ bool PhaseIdealLoop::create_loop_nest(IdealLoopTree* loop, Node_List &old_new) {
   return true;
 }
 
+// This method extracts long range checks and computes the reduced iteration count (reduced_iters_limit) such that all
+// extracted long range checks can be transformed. In particular, we check that
+// - reduced_iters_limit * ABS(scale) <= original_iters_limit < max_jint
+// - we have the proper form "scale*iv + offset <u R" of a range check
+// The returned reduced iteration count is used as the limit of the inner iv in PhaseIdealLoop::create_loop_nest().
 int PhaseIdealLoop::extract_long_range_checks(const IdealLoopTree* loop, jint stride_con, int iters_limit, PhiNode* phi,
                                               Node_List& range_checks) {
   const jlong min_iters = 2;
   jlong reduced_iters_limit = iters_limit;
-  jlong original_iters_limit = iters_limit;
+  const jlong original_iters_limit = iters_limit;
   for (uint i = 0; i < loop->_body.size(); i++) {
     Node* c = loop->_body.at(i);
     if (c->is_IfProj() && c->in(0)->is_RangeCheck()) {
       IfProjNode* if_proj = c->as_IfProj();
-      CallStaticJavaNode* call = if_proj->is_uncommon_trap_if_pattern(Deoptimization::Reason_none);
+      CallStaticJavaNode* call = if_proj->is_uncommon_trap_if_pattern();
       if (call != nullptr) {
         Node* range = nullptr;
         Node* offset = nullptr;
@@ -1115,6 +1171,7 @@ int PhaseIdealLoop::extract_long_range_checks(const IdealLoopTree* loop, jint st
             scale != min_jlong &&
             original_iters_limit / ABS(scale) >= min_iters * ABS(stride_con)) {
           assert(scale == (jint)scale, "scale should be an int");
+          // Ensure: reduced_iters_limit * ABS(scale) <= original_iters_limit < max_jint
           reduced_iters_limit = MIN2(reduced_iters_limit, original_iters_limit/ABS(scale));
           range_checks.push(c);
         }
@@ -1125,149 +1182,1063 @@ int PhaseIdealLoop::extract_long_range_checks(const IdealLoopTree* loop, jint st
   return checked_cast<int>(reduced_iters_limit);
 }
 
-// One execution of the inner loop covers a sub-range of the entire iteration range of the loop: [A,Z), aka [A=init,
-// Z=limit). If the loop has at least one trip (which is the case here), the iteration variable i always takes A as its
-// first value, followed by A+S (S is the stride), next A+2S, etc. The limit is exclusive, so that the final value B of
-// i is never Z.  It will be B=Z-1 if S=1, or B=Z+1 if S=-1.
-
-// If |S|>1 the formula for the last value B would require a floor operation, specifically B=floor((Z-sgn(S)-A)/S)*S+A,
-// which is B=Z-sgn(S)U for some U in [1,|S|].  So when S>0, i ranges as i:[A,Z) or i:[A,B=Z-U], or else (in reverse)
-// as i:(Z,A] or i:[B=Z+U,A].  It will become important to reason about this inclusive range [A,B] or [B,A].
-
-// Within the loop there may be many range checks.  Each such range check (R.C.) is of the form 0 <= i*K+L < R, where K
-// is a scale factor applied to the loop iteration variable i, and L is some offset; K, L, and R are loop-invariant.
-// Because R is never negative (see below), this check can always be simplified to an unsigned check i*K+L <u R.
-
-// When a long loop over a 64-bit variable i (outer_iv) is decomposed into a series of shorter sub-loops over a 32-bit
-// variable j (inner_iv), j ranges over a shorter interval j:[0,B_2] or [0,Z_2) (assuming S > 0), where the limit is
-// chosen to prevent various cases of 32-bit overflow (including multiplications j*K below).  In the sub-loop the
-// logical value i is offset from j by a 64-bit constant C, so i ranges in i:C+[0,Z_2).
-
-// For S<0, j ranges (in reverse!) through j:[-|B_2|,0] or (-|Z_2|,0].  For either sign of S, we can say i=j+C and j
-// ranges through 32-bit ranges [A_2,B_2] or [B_2,A_2] (A_2=0 of course).
-
-// The disjoint union of all the C+[A_2,B_2] ranges from the sub-loops must be identical to the whole range [A,B].
-// Assuming S>0, the first C must be A itself, and the next C value is the previous C+B_2, plus S.  If |S|=1, the next
-// C value is also the previous C+Z_2.  In each sub-loop, j counts from j=A_2=0 and i counts from C+0 and exits at
-// j=B_2 (i=C+B_2), just before it gets to i=C+Z_2.  Both i and j count up (from C and 0) if S>0; otherwise they count
-// down (from C and 0 again).
-
-// Returning to range checks, we see that each i*K+L <u R expands to (C+j)*K+L <u R, or j*K+Q <u R, where Q=(C*K+L).
-// (Recall that K and L and R are loop-invariant scale, offset and range values for a particular R.C.)  This is still a
-// 64-bit comparison, so the range check elimination logic will not apply to it.  (The R.C.E. transforms operate only on
-// 32-bit indexes and comparisons, because they use 64-bit temporary values to avoid overflow; see
-// PhaseIdealLoop::add_constraint.)
-
-// We must transform this comparison so that it gets the same answer, but by means of a 32-bit R.C. (using j not i) of
-// the form j*K+L_2 <u32 R_2.  Note that L_2 and R_2 must be loop-invariant, but only with respect to the sub-loop.  Thus, the
-// problem reduces to computing values for L_2 and R_2 (for each R.C. in the loop) in the loop header for the sub-loop.
-// Then the standard R.C.E. transforms can take those as inputs and further compute the necessary minimum and maximum
-// values for the 32-bit counter j within which the range checks can be eliminated.
-
-// So, given j*K+Q <u R, we need to find some j*K+L_2 <u32 R_2, where L_2 and R_2 fit in 32 bits, and the 32-bit operations do
-// not overflow. We also need to cover the cases where i*K+L (= j*K+Q) overflows to a 64-bit negative, since that is
-// allowed as an input to the R.C., as long as the R.C. as a whole fails.
-
-// If 32-bit multiplication j*K might overflow, we adjust the sub-loop limit Z_2 closer to zero to reduce j's range.
-
-// For each R.C. j*K+Q <u32 R, the range of mathematical values of j*K+Q in the sub-loop is [Q_min, Q_max], where
-// Q_min=Q and Q_max=B_2*K+Q (if S>0 and K>0), Q_min=A_2*K+Q and Q_max=Q (if S<0 and K>0),
-// Q_min=B_2*K+Q and Q_max=Q if (S>0 and K<0), Q_min=Q and Q_max=A_2*K+Q (if S<0 and K<0)
-
-// Note that the first R.C. value is always Q=(S*K>0 ? Q_min : Q_max).  Also Q_{min,max} = Q + {min,max}(A_2*K,B_2*K).
-// If S*K>0 then, as the loop iterations progress, each R.C. value i*K+L = j*K+Q goes up from Q=Q_min towards Q_max.
-// If S*K<0 then j*K+Q starts at Q=Q_max and goes down towards Q_min.
-
-// Case A: Some Negatives (but no overflow).
-// Number line:
-// |s64_min   .    .    .    0    .    .    .   s64_max|
-// |    .  Q_min..Q_max .    0    .    .    .     .    |  s64 negative
-// |    .     .    .    .    R=0  R<   R<   R<    R<   |  (against R values)
-// |    .     .    .  Q_min..0..Q_max  .    .     .    |  small mixed
-// |    .     .    .    .    R    R    R<   R<    R<   |  (against R values)
+// We started from a long loop:
 //
-// R values which are out of range (>Q_max+1) are reduced to max(0,Q_max+1).  They are marked on the number line as R<.
+//     for (long i = outer_init; i < outer_limit; i += stride) {
+//         ...
+//         // One or more range checks of the form
+//         //     RangeCheck(i*K + L, R)
+//         // where
+//         //     i = iv
+//         //     K = scale,  loop-invariant
+//         //     L = offset, loop-invariant
+//         //     R = range,  loop-invariant and non-negative
+//         RangeCheck(i*scale1 + offset1, range1) = i*scale1 + offset1 <64u range1
+//         RangeCheck(i*scale2 + offset2, range2) = i*scale2 + offset2 <64u range2
+//         ...
+//     }
 //
-// So, if Q_min <s64 0, then use this test:
-// j*K + s32_trunc(Q_min) <u32 clamp(R, 0, Q_max+1) if S*K>0 (R.C.E. steps upward)
-// j*K + s32_trunc(Q_max) <u32 clamp(R, 0, Q_max+1) if S*K<0 (R.C.E. steps downward)
-// Both formulas reduce to adding j*K to the 32-bit truncated value of the first R.C. expression value, Q:
-// j*K + s32_trunc(Q) <u32 clamp(R, 0, Q_max+1) for all S,K
-
-// If the 32-bit truncation loses information, no harm is done, since certainly the clamp also will return R_2=zero.
-
-// Case B: No Negatives.
-// Number line:
-// |s64_min   .    .    .    0    .    .    .   s64_max|
-// |    .     .    .    .    0 Q_min..Q_max .     .    |  small positive
-// |    .     .    .    .    R>   R    R    R<    R<   |  (against R values)
-// |    .     .    .    .    0    . Q_min..Q_max  .    |  s64 positive
-// |    .     .    .    .    R>   R>   R    R     R<   |  (against R values)
+// which we transformed into a loop nest:
 //
-// R values which are out of range (<Q_min or >Q_max+1) are reduced as marked: R> up to Q_min, R< down to Q_max+1.
-// Then the whole comparison is shifted left by Q_min, so it can take place at zero, which is a nice 32-bit value.
+//     for (long i = outer_init; i < outer_limit; i += outer_stride) {
+//         for (int j = 0; j < limit; j += stride) {
+//             ...
+//             // One or more range checks of the form
+//             //     RangeCheck((i+j)*K + L, R)
+//             // where
+//             //     i = outer_iv, inner-loop-invariant
+//             //     j = inner_iv
+//             //     K = scale,  loop-invariant
+//             //     L = offset, loop-invariant
+//             //     R = range,  loop-invariant and non-negative
+//             // and when combining the inner-loop-invariant offsets i and L together, we get:
+//             //     RangeCheck(j*K + Q, R)
+//             // where
+//             //     Q = i*K + L, loop-invariant, scaled outer_iv + offset
+//             RangeCheck((i+j)*scale1 + offset1, range1) = (i+j)*scale1 + offset1 <64u range1
+//                                                        =    j *scale1 + Q1      <64u range1
+//             RangeCheck((i+j)*scale2 + offset2, range2) = (i+j)*scale2 + offset2 <64u range2
+//                                                        =    j *scale2 + Q2      <64u range2
+//             ...
+//         }
+//     }
 //
-// So, if both Q_min, Q_max+1 >=s64 0, then use this test:
-// j*K + 0         <u32 clamp(R, Q_min, Q_max+1) - Q_min if S*K>0
-// More generally:
-// j*K + Q - Q_min <u32 clamp(R, Q_min, Q_max+1) - Q_min for all S,K
-
-// Case C: Overflow in the 64-bit domain
-// Number line:
-// |..Q_max-2^64   .    .    0    .    .    .   Q_min..|  s64 overflow
-// |    .     .    .    .    R>   R>   R>   R>    R    |  (against R values)
+// Where the outer loop iv takes the values
+//     i = [outer_init, outer_limit) = [outer_init, outer_last], where outer_last = outer_limit - X, for some X
+// and the inner loop iv takes the values
+//     j = [0,          limit) =       [0,          last],       where last       = limit       - Y, for some Y.
 //
-// In this case, Q_min >s64 Q_max+1, even though the mathematical values of Q_min and Q_max+1 are correctly ordered.
-// The formulas from the previous case can be used, except that the bad upper bound Q_max is replaced by max_jlong.
-// (In fact, we could use any replacement bound from R to max_jlong inclusive, as the input to the clamp function.)
+// We could also have an initial int loop that contains long range checks involving the int iv. These long range checks
+// can also be transformed by converting the int loop into a loop nest.
 //
-// So if Q_min >=s64 0 but Q_max+1 <s64 0, use this test:
-// j*K + 0         <u32 clamp(R, Q_min, max_jlong) - Q_min if S*K>0
-// More generally:
-// j*K + Q - Q_min <u32 clamp(R, Q_min, max_jlong) - Q_min for all S,K
+// We notice that even though we have an int-counted inner loop, we still have long range checks (64-bit) for which
+// we cannot apply range check elimination because that only works for int range checks (32-bit).
+// The goal of PhaseIdealLoop::transform_long_range_checks() is therefore to transform these long range checks to
+// equivalent int range checks that can be eliminated by C2's regular int-based range check elimination:
 //
-// Dropping the bad bound means only Q_min is used to reduce the range of R:
-// j*K + Q - Q_min <u32 max(Q_min, R) - Q_min for all S,K
+//     Transform a long range check in the inner int loop
+//         (i * K) + L  <u64 R
+//     to an equivalent int range check of the form
+//         (j * K) + L2 <u32 R2
+//     Or more formally:
+//         (i * K) + L  <u64 R
+//         CmpUL(AddL(MulL(i, K), L),  R)
+//     is true iff
+//         (j * K) + L2 <u32 R2
+//         CmpU(AddI(MulI(j, K), L2), R2)
+//     for every j in the inner loop where the new L2 and R2 are inner-loop-invariant.
 //
-// Here the clamp function is a 64-bit min/max that reduces the dynamic range of its R operand to the required [L,H]:
-//     clamp(X, L, H) := max(L, min(X, H))
-// When degenerately L > H, it returns L not H.
 //
-// All of the formulas above can be merged into a single one:
-//     L_clamp = Q_min < 0 ? 0 : Q_min        --whether and how far to left-shift
-//     H_clamp = Q_max+1 < Q_min ? max_jlong : Q_max+1
-//             = Q_max+1 < 0 && Q_min >= 0 ? max_jlong : Q_max+1
-//     Q_first = Q = (S*K>0 ? Q_min : Q_max) = (C*K+L)
-//     R_clamp = clamp(R, L_clamp, H_clamp)   --reduced dynamic range
-//     replacement R.C.:
-//       j*K + Q_first - L_clamp <u32 R_clamp - L_clamp
-//     or equivalently:
-//       j*K + L_2 <u32 R_2
-//     where
-//       L_2 = Q_first - L_clamp
-//       R_2 = R_clamp - L_clamp
+// Various details of this transformation would break badly if R could be negative, so this transformation only operates
+// after obtaining hard evidence that R < 0 is impossible. For example, if R comes from a LoadRange node, we know R
+// cannot be negative.  For explicit checks (of both int and long) a proof is constructed in
+// inline_preconditions_checkIndex, which triggers an uncommon trap if R < 0, then wraps R in a ConstraintCastNode with
+// a non-negative type. Later on, when IdealLoopTree::is_range_check_if looks for an optimizable range check, it checks
+// that the type of that R node is non-negative. Any "wild" R node that could be negative is not treated as an
+// optimizable range check, but R values from a.length and inside checkIndex are good to go.
 //
-// Note on why R is never negative:
 //
-// Various details of this transformation would break badly if R could be negative, so this transformation only
-// operates after obtaining hard evidence that R<0 is impossible.  For example, if R comes from a LoadRange node, we
-// know R cannot be negative.  For explicit checks (of both int and long) a proof is constructed in
-// inline_preconditions_checkIndex, which triggers an uncommon trap if R<0, then wraps R in a ConstraintCastNode with a
-// non-negative type.  Later on, when IdealLoopTree::is_range_check_if looks for an optimizable R.C., it checks that
-// the type of that R node is non-negative.  Any "wild" R node that could be negative is not treated as an optimizable
-// R.C., but R values from a.length and inside checkIndex are good to go.
+// The remaining comment first establishes some pre-conditions under which the above transformation is correct and then
+// shows a formal proof of the correctness of the transformation.
 //
+// The conditions must already have been checked upon entering this method. We will refer to code where this happened.
+//
+// Before we start, we first need to introduce some notation rules (also used later for the transformation proof).
+//
+//
+// Notation
+// ========
+// In this section, the +/- symbol is only used for the addition/subtraction in the set of infinite-width integers.
+// The addition/subtraction in the set of 32/64-bit integers are AddI/SubI and AddL/SubL, respectively.
+//
+// On the other hand, comparison operators are used to denote the comparison operator in the set of infinite-width
+// integers, or the signed comparison in the set of fixed-width integers. Unsigned comparisons in the set of fixed-width
+// integers are prefixed with u.
+//
+// Denote SI/L(x), UI/L(x) being operators converting a fixed-width integral value to its infinite-width mathematical
+// signed value and unsigned value, respectively.
+// For example:
+// - SI(x) = UI(x) = 1, for x = int32_t(1)
+// - SI(x) = -1,        for x = int32_t(-1)
+// - UL(x) = 2^64 - 1,  for x = int64_t(-1)
+//
+// Denote TruncL(x) being a conversion from an infinite-width integer x to an int64_t
+// For example:
+// - TruncL(max_jlong)     = max_jlong
+// - TruncL(max_jlong + 1) = min_jlong
+//
+// Denote Cmp being the comparison operator in the set of infinite-width integers.
+// - Cmp(x, y)
+//
+// Now that we established some notation, we continue defining the conditions that are required for valid long range
+// check transformations.
+//
+//
+// Conditions
+// ==========
+//
+// Condition (KI)
+// --------------
+// In PhaseIdealLoop::extract_long_range_check(), we check the condition
+//     original_iters_limit / ABS(scale) >= min_iters * ABS(stride_con)    (KI-1)
+// where
+//     K = scale
+//     min_iters = 2
+//     0 < original_iters_limit < max_jint
+//     ABS(stride_con) > 0
+// From (KI-1)
+//     min_iters * ABS(stride_con) = 2 * ABS(stride_con) <= original_iters_limit / ABS(K)
+// then
+//    2 * ABS(stride_con) * ABS(K) <= original_iters_limit
+// and
+//    0 <= ABS(K) <= original_iters_limit < max_jint
+//
+// It follows that K is indeed an int32_t (KI).
+//
+// Condition (R0)
+// --------------
+// In PhaseIdealLoop::extract_long_range_check(), we check IdealLoopTree::is_range_check_if() which guarantees that
+//    R >= 0
+// because R is either a LoadRange or an integer that is non-negative (R0).
+//
+// Conditions (P-lo), (P-hi), (Q-lo), (Q-hi), and (Q-lo-hi)
+// --------------------------------------------------------
+// j is to be the induction variable of an int counted loop (i.e. the inner iv).
+// From PhaseIdealLoop::extract_long_range_check() and K = scale, we reduce the iterations so that:
+//     reduced_iters_limit * ABS(K) <= original_iters_limit < max_jint    (Q1)
+//
+// By the fundamentals of an int counted loop, we have:
+//     j_min, j_max being int32_t values
+// such that
+//     SI(j_min) <= SI(j) <= SI(j_max)    (Q2)
+//
+// Furthermore, due to how we construct the int counted loop, we also have
+//     0 <= SI(j_max) - SI(j_min) <= reduced_iters_limit    (Q3)
+//
+// This means that:
+//
+// For K > 0, we multiply K to (Q2)
+//     SI(j_min) * K <= SI(j) * K <= SI(j_max) * K
+// and to (Q3)
+//     0 <= SI(j_max) * K - SI(j_min) * K     <= reduced_iters_limit * K
+//                                            <  max_jint    (apply (Q1))
+// and we get
+//     0 <  SI(j_max) * K - SI(j_min) * K + 1 <= max_jint    (Q4)
+//
+// For K < 0, we multiply K to (Q2)
+//     SI(j_min) * K >= SI(j) * K >= SI(j_max) * K
+// and to (Q3)
+//     0 <= SI(j_min) * K - SI(j_max) * K     <= reduced_iters_limit * -K
+//                                            <  max_jint    (apply (Q1))
+// and we get
+//     0 <  SI(j_min) * K - SI(j_max) * K + 1 <= max_jint    (Q5)
+//
+// Since the multiplication of int32_t values must be an int64_t value, we can choose:
+//     (P-lo): P_lo such that SL(P_lo) is the smallest value of "SI(j) * K"
+//     (P-hi): P_hi such that SL(P_hi) is the largest  value of "SI(j) * K" plus 1.
+//
+// This means that:
+//
+// For K > 0, we have:
+//     SL(P_lo) = SI(j_min) * K
+//     SL(P_hi) = SI(j_max) * K + 1
+// which implies
+//     SL(P_lo) = SI(j_min) * K <= SI(j) * K <= SI(j_max) * K + 1 = SL(P_hi)
+// Starting from (Q4)
+//     0 < SI(j_max) * K - SI(j_min) * K + 1 <= max_jint
+// we get
+//     0 < SL(P_hi)      - SL(P_lo)          <= max_jint    (Q6)
+//
+// For K < 0, we have:
+//     SL(P_lo) = SI(j_max) * K
+//     SL(P_hi) = SI(j_min) * K + 1
+// which implies
+//     SL(P_lo) = SI(j_max) * K <= SI(j) * K <= SI(j_min) * K + 1 = SL(P_hi)
+// Starting from (Q5)
+//     0 < SI(j_min) * K - SI(j_max) * K + 1 <= max_jint
+// we get
+//     0 < SL(P_hi)      - SL(P_lo)          <= max_jint    (Q7)
+//
+// As a result, from (Q6) and (Q7), we see that
+//     0 < SL(P_hi) - SL(P_lo) <= max_jint    (Q8)
+//
+// From (P-lo)
+//    SL(P_lo) <= SI(j) * K
+// and (P-hi)
+//    SL(P_hi) >= SI(j) * K + 1
+// and (Q8) follows
+//     0 <= SI(j) * K - SL(P_lo)
+//       <  SL(P_hi)  - SL(P_lo)
+//       <= max_jint    (Q9)
+//
+// Since SI(j) and K are int32_t values, their multiplication
+//     SI(j) * K
+// cannot overflow the int64_t range and therefore
+//     SI(j) * K = SL(MulL(ConvI2L(j), K))    (Q10)
+//
+// Starting from (Q9)
+//     0 <= SI(j) * K               - SL(P_lo) < SL(P_hi) - SL(P_lo) <= max_jint
+// it follows with (Q10)
+//     0 <= SL(MulL(ConvI2L(j), K)) - SL(P_lo) < SL(P_hi) - SL(P_lo) <= max_jint    (Q11)
+//
+// From (Q9)
+//     0 <= SL(P_hi) - SL(P_lo) <= max_jint
+// it follows that SubL(P_hi, P_lo) does not overflow the signed long domain:
+//     SL(SubL(P_hi, P_lo)) = SL(P_hi) - SL(P_lo)    (Q12)
+// and from (Q11)
+//     SubL(MulL(ConvI2L(j), K), P_lo)
+// does not overflow the signed long domain:
+//     SL(SubL(MulL(ConvI2L(j), K), P_lo) = SL(MulL(ConvI2L(j), K)) - SL(P_lo)    (Q13)
+//
+// From (Q11)
+//     0 <= SL(MulL(ConvI2L(j), K)) - SL(P_lo)  < SL(P_hi) - SL(P_lo) <= max_jint
+// we apply (Q13)
+//     0 <= SL(SubL(MulL(ConvI2L(j), K), P_lo)) < SL(P_hi) - SL(P_lo) <= max_jint
+// and apply (Q12)
+//     0 <= SubL(MulL(ConvI2L(j), K), P_lo)     < SubL(P_hi, P_lo)    <= max_jint    (Q14)
+//
+// Note that we can do a simple reassociation of SubL if x, y, and z are int64_t:
+//     SubL(x, y) = SubL(AddL(x, z), AddL(y, z))    (Q15)
+// We apply (Q15) to both sides of (Q14)
+//     0 <= SubL(     MulL(ConvI2L(j), K),          P_lo))    < SubL(     P_hi,          P_lo)     <= max_jint
+// and get
+//     0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), AddL(P_lo, Q)) < SubL(AddL(P_hi, Q), AddL(P_lo, Q)) <= max_jint    (Q16)
+//
+// We can insert
+//     Q_lo = AddL(P_lo, Q)    (Q-lo)
+// and
+//     Q_hi = AddL(P_hi, Q)    (Q-hi)
+// in (Q16) and get (Q-lo-hi)
+//     0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo        ) < SubL(Q_hi,          Q_lo)           <= max_jint
+//
+// Condition (LHS)
+// ---------------
+// We ensure with
+//     PhaseIdealLoop::extract_long_range_check() -> PhaseIdealLoop::is_range_check_if()
+// that we indeed have the form
+//     AddL(MulL(ConvI2L(j), K), Q)    (done with PhaseIdealLoop::is_scaled_iv_plus_offset())
+// for the long range check with R (R0):
+//     LHS = CmpUL(AddL(MulL(ConvI2L(j), K), Q), R)
+//
+//
+// We have our conditions
+//     (KI):      K is an int32_t constant
+//     (P-lo):    P_lo: The smallest value of "j * K" (i.e. the smallest value of the inner scaled iv),        an int64_t value
+//     (P-hi):    P_hi: The largest  value of "j * K" (i.e. the largest  value of the inner scaled iv) plus 1, an int64_t value
+//     (Q-lo):    Q_lo = AddL(P_lo, Q), an int64_t value
+//     (Q-hi):    Q_hi = AddL(P_hi, Q), an int64_t value
+//     (R0):      R is an int64_t value such that R >= 0
+//     (Q-lo-hi): 0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) < SubL(Q_hi, Q_lo) <= max_jint
+//     (LHS):     LHS = CmpUL(AddL(MulL(ConvI2L(j), K), Q), R)
+// and define the additional variables
+//     (JI):      j is the inner iv, an int32_t value (actually further clamped by the possible values of the inner iv)
+//     (QL):      Q is an int64_t value
+//     (L-clamp): L_clamp = MaxL(Q_lo, 0)
+//     (H-clamp): H_clamp = Q_hi < Q_lo ? max_jlong : Q_hi
+//     (R-clamp): R_clamp = MaxL(MinL(R, H_clamp), L_clamp)
+// and our target int range check as
+//     RHS = CmpU(AddI(MulI(j, K), ConvL2I(SubL(Q, L_clamp))), ConvL2I(SubL(R_clamp, L_clamp)))
+//
+//
+// Now that we established our conditions and definitions, we prove that
+//     (LHS < 0) == (RHS < 0)
+// which means that we can safely replace the long range check (LHS) with the int range check (RHS).
+//
+//
+// Proof
+// =====
+// Before starting with the proof, we start with some definitions and lemmas relevant for the proof.
+//
+// Definitions
+// ===========
+// Given x, y being int64_t values, we have:
+// (CmpL-SL):  CmpL(x, y)  = Cmp(SL(x), SL(y))
+// (CmpUL-UL): CmpUL(x, y) = Cmp(UL(x), UL(y))
+//
+// Given x, y being int64_t values with x < 0 and y >= 0:
+// (CmpUL-gt): CmpUL(x, y) > 0
+//
+// Given x being an int32_t value:
+// (CmpU-gte-zero): CmpU(x, 0) >= 0
+//
+// When the following AddL/SubL do not overflow, then:
+// (AddL-SL-no-overflow): SL(AddL(x, y)) = SL(x) + SL(y)
+// (SubL-UL-no-overflow): UL(SubL(x, y)) = UL(x) - UL(y)
+//
+// When x, y < 0, then
+// (SubL-no-overflow): SubL(x, y) does not overflow the long signed domain
+//
+// No-Overflow-Lemmas
+// ==================
+// SubL-pos-no-overflow
+// --------------------
+// When x, y >= 0, both being int64_t values, then
+//     SubL(x, y)
+// does not overflow the long signed domain.
+//
+// Proof:
+// max_jlong >= SL(x) - 0
+//           >  SL(x) - 1
+//           >  ...
+//           >  SL(x) - max_jlong
+//           > min_jlong
+//
+// We refer to this lemma with (SubL-pos-no-overflow).
+//
+// AddL-no-overflow
+// ----------------
+// When x <= 0 and y >= 0, both being int64_t values, then
+//     AddL(x, y)
+// does not overflow the long signed domain.
+//
+// Proof:
+// min_jlong <= SL(x) + 0
+//           <  SL(x) + 1
+//           <  ...
+//           <  SL(x) + max_jlong
+//           <= max_jlong
+//
+// We refer to this lemma with (AddL-no-overflow).
+//
+// Lemma 1
+// =======
+// For x being an int64_t value such that min_jint <= x <= max_jint
+//     x = ConvI2L(ConvL2I(x))
+//
+// Proof:
+// If 0 <= x <= max_jint, the upper 33 bits of x are 0s.
+// ConvL2I(x) truncates 32 bits, leaving a value with the highest bit being 0.
+// ConvI2L(ConvL2I(x)) signed extends this value, filling the 32 upper bits of the result with 0.
+// As a result, x and ConvI2L(ConvL2I(x)) have the same 32 lower bits, and their 32 upper bits are all 0,
+// which means x == ConvI2L(ConvL2I(x)).
+//
+// Otherwise, min_jint <= x < 0, the upper 33 bits of x are 1s.
+// ConvL2I(x) truncates 32 bits, leaving a value with the highest bit being 1.
+// ConvI2L(ConvL2I(x)) signed extends this value, filling the 32 upper bits of the result with 1.
+// As a result, x and ConvI2L(ConvL2I(x)) have the same 32 lower bits, and their 32 upper bits are all 1, which means x == ConvI2L(ConvL2I(x))
+//
+// Lemma 2
+// =======
+// Fox x being an int32_t value
+//     x = ConvL2I(ConvI2L(x))
+//
+// Proof:
+// ConvL2I(ConvI2L(x)) extends x with 32 bits, then truncates those without touching the 32 lower bits. As a result, x == ConvL2I(ConvI2L(x))
+//
+// Lemma 3
+// =======
+// For x, y being int32_t values
+// CmpU(x, y) = CmpUL(ConvI2L(x), ConvI2L(y))
+//
+// Proof:
+// This is because
+//     UL(ConvI2L(0)) < UL(ConvI2L(1)) < UL(ConvI2L(2)) < ... < UL(ConvI2L(max_jint))
+//                    < UL(ConvI2L(min_jint)) < ... < UL(ConvI2L(-1))
+// is the same ordering as
+//     UI(0) < UI(1) < UI(2) < ... < UI(max_jint) < UI(min_jint) < ... < UI(-1)
+//
+// Lemma 4
+// =======
+// For x, y being int64_t values
+// ConvL2I(AddL/SubL/MulL(x, y)) == AddI/SubI/MulI(ConvL2I(x), ConvL2I(y))
+//
+// Proof:
+// UI(ConvL2I(AddL(x, y))) == UL(AddL(x, y)) mod 2^32                        (because UI(ConvL2I(v)) == UL(v) mod 2^32)
+//                         == ((UL(x) + UL(y)) mod 2^64) mod 2^32            (because UL(AddL(u, v)) == (UL(u) + UL(v)) mod 2^64)
+//                         == (UL(x) + UL(y)) mod 2^32                       (because (v mod 2^64) mod 2^32 == v mod 2^32)
+//                         == ((UL(x) mod 2^32) + (UL(y) mod 2^32)) mod 2^32 (because (u + v) mod 2^32 == ((u mod 2^32) + (v mod 2^32)) mod 2^32)
+//                         == (UI(ConvL2I(x)) + UI(ConvL2I(y))) mod 2^32     (because UI(ConvL2I(v)) == UL(v) mod 2^32)
+//                         == UI(AddI(ConvL2I(x), ConvL2I(y)))               (because UI(AddI(u, v)) == (UI(u) + UI(v)) mod 2^32)
+//
+// Which means ConvL2I(AddL(x, y)) == AddI(ConvL2I(x), ConvL2I(y)) (because UI(u) == UI(v) necessarily implies u == v)
+//
+// Lemma 5
+// =======
+// For x, y, z being int64_t values such that AddL(x, z) and AddL(y, z) do not under-/overflow the signed long domain.
+//     CmpL(x, y) == CmpL(AddL(x, z), AddL(y, z))
+//
+// Proof:
+// This means that:
+//     CmpL(AddL(x, z), AddL(y, z)) = Cmp(SL(AddL(x, z)), SL(AddL(y, z)) (apply (CmpL-SL))
+//                                  = Cmp(SL(x) + SL(z), SL(y) + SL(z))  (apply (AddL-SL-no-overflow)))
+//                                  = Cmp(S(x), S(y))                    (because Cmp(u + t, v + t) == Cmp(u, v))
+//                                  = CmpL(x, z)                         (apply (CmpL-SL))
+//
+// Lemma 6
+// =======
+// For x, y, z being int64_t values such that SubL(x, z) and SubL(y, z) do not under-/overflow the unsigned long domain
+//     CmpUL(x, y) == CmpUL(SubL(x, z), SubL(y, z))
+//
+// Proof:
+// This means that:
+//     CmpUL(SubL(x, z), SubL(y, z)) = Cmp(UL(SubL(x, z)), UL(SubL(y, z))) (apply (CmpL-SL))
+//                                   = Cmp(U(x) - U(z), U(y) - U(z))       (apply (SubL-UL-no-overflow))
+//                                   = Cmp(U(x), U(y))                     (because Cmp(u - t, v - t) == Cmp(u, v))
+//                                   = CmpUL(x, y)                         (apply (CmpL-SL))
+//
+// Lemma 7
+// =======
+// For x, y, z being int64_t values such that x < y, y >= 0, z >= 0
+//     CmpUL(x, z) = CmpUL(x, MinL(y, z))
+//
+// Proof:
+// If y > z (trivial):
+//     CmpUL(x, z) = CmpUL(x, MinL(y, z))
+//                 = CmpUL(x, z)
+//
+// If y <= z:
+//     CmpUL(x, z) = CmpUL(x, MinL(y, z))
+//                 = CmpUL(x, y)
+//
+// We now show that for all x, the above equation is true.
+//
+// Case x >= 0:
+// From all case assumptions, we have:
+//     0 <=  x <  y <=  z
+// We can directly convert to unsigned
+//     0 <=u x <u y <=u z
+// Therefore
+//     x <u z
+// and
+//     x <u y
+// and therefore the comparisons have the same results:
+//     CmpUL(x, z) = CmpUL(x, y)
+//
+// Case x < 0:
+// From all case assumptions, we have:
+//     x < 0 <= y <= z
+// We can convert to unsigned
+//     0 <=u y <=u z <u x
+// Therefore
+//     y <u x
+// and
+//     z <u x
+// and therefore the comparisons have the same results:
+//     CmpUL(x, z) = CmpUL(x, y)
+//
+//
+// Now that we have established some definitions and lemmas, we can prove that
+//     (LHS < 0) == (RHS < 0)
+// for given Q_lo and Q_hi int64_t values
+//
+//
+// Proof: (LHS < 0) == (RHS < 0)
+// =============================
+// From (Q-lo-hi)
+//     0 < SubL(Q_hi, Q_lo) <= max_jint
+// we have 4 cases for Q_hi and Q_lo
+// - 1. Q_lo, Q_hi <= 0
+// - 2. Q_lo < 0 < Q_hi
+// - 3. Q_lo, Q_hi >= 0
+// - 4. Q_hi < 0 < Q_lo
+// for which we all need to show that
+//     (LHS < 0) == (RHS < 0)
+//
+// Case 1 and 3 can actually be improved:
+//     Case 1: Q_lo, Q_hi <= 0  ->  Q_lo < Q_hi <= 0
+//     Case 3: Q_lo, Q_hi >= 0  ->  0 <= Q_lo < Q_hi
+//
+// Proof by Contradiction:
+// If Q_lo = Q_hi:
+//     SubL(Q_hi, Q_lo) = SubL(Q_hi, Q_hi) = 0
+// which violates (Q-lo-hi)
+//     0 < SubL(Q_hi, Q_lo) <= max_jint
+//
+// If Q_lo > Q_hi:
+//     Case 1: Q_hi < Q_lo <= 0
+//     Case 3: 0 <= Q_hi < Q_lo
+// then
+//     min_jlong <= SubL(Q_hi, Q_lo) < 0
+// in both cases which violates (Q-lo-hi)
+//
+//
+// We use the improved cases 1 and 3 in the following when proving
+//     (LHS < 0) == (RHS < 0)
+// for all 4 cases for Q_hi and Q_lo:
+//
+//
+// Case 1: Q_lo < Q_hi <= 0
+// ========================
+// We can simplify the given clamp values:
+// L_clamp = MaxL(Q_lo, 0)
+//         = 0
+// H_clamp = Q_hi < Q_lo ? max_jlong : Q_hi
+//         = Q_hi
+// R_clamp = MaxL(MinL(R, H_clamp), L_clamp)
+//         = MaxL(MinL(R, Q_hi   ), 0)
+//         = MaxL(Q_hi, 0) (because R >= 0, Q_hi < 0)
+//         = 0             (because Q_hi < 0)
+//
+//
+// From (Q-lo-hi)
+//     0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) < SubL(Q_hi, Q_lo)
+// together with Q_lo < 0 (Case 1), we see that
+//     AddL(SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo),    Q_lo)
+//          ---------------- >= 0 ------------------  --- < 0 ---
+// and
+//     AddL(SubL(Q_hi, Q_lo),    Q_lo)
+//          ----- > 0 -----   --- < 0 ---
+// both cannot not overflow the signed long domain (1-no-overflow) due to (AddL-no-overflow).
+//
+// The form (Q-lo-hi)
+//     0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) < SubL(Q_hi, Q_lo) <= max_jint
+// can also be written as
+//     CmpL(     SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo),             SubL(Q_hi, Q_lo))        < 0
+// with (1-no-overflow), we can apply Lemma 5 and add Q_lo to both sides
+//     CmpL(AddL(SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo), Q_lo), AddL(SubL(Q_hi, Q_lo), Q_lo)) < 0
+// cancel out the Q_lo terms
+//     CmpL(          AddL(MulL(ConvI2L(j), K), Q),                         Q_hi)               < 0
+// and with (Case 1) see that
+//     AddL(MulL(ConvI2L(j), K), Q) < Q_hi <= 0    (1a)
+//
+// From (1a), we know that
+//     a = AddL(MulL(ConvI2L(j), K), Q) < 0
+// and from (R0) that
+//     b = R >= 0
+// which satisfies (CmpUL-gt) and we can conclude that
+//     LHS = CmpUL(AddL(MulL(ConvI2L(j), K), Q),       R)     > 0
+//                 ----------- = a -----------    --- = b ---
+//
+// Inserting the simplified L_clamp and R_clamp from above, we get for RHS
+//     RHS == CmpU(AddI(MulI(j, K), ConvL2I(SubL(Q, L_clamp))), ConvL2I(SubL(R_clamp, L_clamp)))
+//         == CmpU(AddI(MulI(j, K), ConvL2I(SubL(Q, 0))),       ConvL2I(SubL(0, 0)))
+//         == CmpU(AddI(MulI(j, K), ConvL2I(     Q   )),        0)
+//         == CmpU(c                                   ,        0)
+//         >= 0     (apply (CmpU-gte-zero))
+//
+//
+// We showed that
+//     LHS > 0
+// and
+//     RHS >= 0
+// and therefore proved that
+//     (LHS < 0) == (RHS < 0) == false
+//
+//
+// Case 2: Q_lo < 0 < Q_hi
+// =======================
+// We can simplify the given clamp values:
+// L_clamp = MaxL(Q_lo, 0)
+//         = 0
+// H_clamp = Q_hi < Q_lo ? max_jlong : Q_hi
+//         = Q_hi
+// R_clamp = MaxL(MinL(R, H_clamp), L_clamp)
+//         = MaxL(MinL(R, Q_hi   ), 0)
+//         = MinL(R, Q_hi) (because R, Q_hi >= 0)
+//
+//
+// Looking at (Case 2):
+//     Q_hi > 0 > Q_lo
+// we have a constrained positive difference
+//     0 < SL(Q_hi) - SL(Q_lo)
+//       <= max_jlong + (-min_jlong)
+//       =  (2 * max_jlong) + 1
+//       =  2^64 - 1
+//
+// If
+//     0 < SL(Q_hi) - SL(Q_lo) <= max_jlong
+// then we don't have an overflow of SubL(Q_hi, Q_lo).
+//
+// If
+//     max_jlong < SL(Q_hi) - SL(Q_lo) <= 2^64 - 1
+// then SubL(Q_hi, Q_lo) leads to exactly one overflow. The result is always negative:
+//     SubL(Q_hi, Q_lo) = TruncL(SL(Q_hi) - SL(Q_lo)) = SL(Q_hi) - SL(Q_lo) - 2^64 < 0
+// This case is impossible as it violates (Q-lo-hi)
+//     0 < SubL(Q_hi, Q_lo)
+// We conclude that SubL(Q_hi, Q_lo) does not overflow the signed long domain (2a-no-overflow).
+//
+//
+// From (Q-lo-hi) and (2a-no-overflow), we get
+//     max_jint >=    SubL(Q_hi, Q_lo)
+//               = SL(SubL(Q_hi, Q_lo))
+//               = SL(Q_hi) - SL(Q_lo)    (2a)
+//
+// Moreover, from (Case 2), we get
+//        Q_hi  > 0
+//     SL(Q_hi) > 0    (2b)
+// and
+//        Q_lo  < 0
+//     SL(Q_lo) < 0    (2c)
+//
+// It follows for Q_lo
+//     SL(Q_lo) =  SL(Q_hi) - (SL(Q_hi) - SL(Q_lo))
+//              >  0        - (SL(Q_hi) - SL(Q_lo))    (apply (2b))
+//              >= 0        - max_jint                 (apply (2a))
+//              =            -max_jint
+// and as a result
+//     Q_lo > -max_jint    (2e)
+//
+// It follows for Q_hi
+//     SL(Q_hi) = (SL(Q_hi) - SL(Q_lo)) + SL(Q_lo)
+//              <= max_jint +             SL(Q_lo)     (apply (2a))
+//               < max_jint                            (apply (2c))
+// and as a result
+//     Q_hi < max_jint     (2f)
+//
+// With (2e) (2f), and (Case 2), we see that Q_lo and Q_hi fit into the 32-bit integer range:
+//     -max_jint < Q_lo < 0 < Q_hi < max_jint    (2g)
+//
+//
+// From (Q-lo-hi)
+//     0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) < SubL(Q_hi, Q_lo) <= max_jint
+// together with Q_lo < 0 (Case 2), we see that neither adding Q_lo to the left side
+//     AddL(SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo),    Q_lo)
+//          ---------------- >= 0 ------------------  --- < 0 ---
+// nor to the right side
+//     AddL(SubL(Q_hi, Q_lo),    Q_lo)
+//          ----- > 0 -----   --- < 0 ---
+// can overflow the signed long domain (2b-no-overflow).
+//
+//
+// The form (Q-lo-hi)
+//     0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) < SubL(Q_hi, Q_lo) <= max_jint
+// can also be written as
+//     CmpL(     SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo),             SubL(Q_hi, Q_lo))        < 0
+// with (2b-no-overflow), we can apply Lemma 5 to add Q_lo
+//     CmpL(AddL(SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo), Q_lo), AddL(SubL(Q_hi, Q_lo), Q_lo)) < 0
+// cancel out the Q_lo terms
+//     CmpL(          AddL(MulL(ConvI2L(j), K), Q),                         Q_hi)               < 0
+// and with (Case 2) and (2f) see that
+//     AddL(MulL(ConvI2L(j), K), Q) < Q_hi < max_jint    (2h)
+//
+//
+// From (Q-lo-hi)
+//     0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo)
+// we see that neither adding Q_lo to the left side
+//     AddL(0, Q_lo) = Q_lo
+// nor to the right side (already shown with (2b-no-overflow))
+//     AddL(SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo), Q_lo)
+// can overflow the signed long domain (2c-no-overflow).
+//
+//
+// The form (Q-lo-hi)
+//     0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) < SubL(Q_hi, Q_lo) <= max_jint
+// can also be written as
+//     CmpL(     0,             SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo))        <= 0
+// with (2c-no-overflow), we can apply Lemma 5 to add Q_lo
+//     CmpL(AddL(0, Q_lo), AddL(SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo), Q_lo)) <= 0
+// cancel out the Q_lo terms and simplify
+//     CmpL(        Q_lo , AddL(          MulL(ConvI2L(j), K), Q))               <= 0
+// and with (Case 2) and (2e) see that
+//     AddL(MulL(ConvI2L(j), K), Q) >= Q_lo > -max_jint    (2i)
+//
+//
+// Putting (2h) and (2i) together, we see that the AddL actually fits into the 32-bit integer range
+//    -max_jint < Q_lo <= AddL(MulL(ConvI2L(j), K), Q) < Q_hi < max_jint    (2j)
+//
+// With (2j) and (R0), we also conclude
+//     -max_jint < MinL(Q_hi, R) < max_jint    (2k)
+//
+// We notice with
+//     (2h):     x = AddL(MulL(ConvI2L(j), K), Q) < Q_hi
+//     (Case 2): y = Q_hi > 0
+//     (R0):     z = R >= 0
+// that Lemma 7 can be applied
+//     LHS = CmpUL(                AddL(MulL(ConvI2L(j),  K),          Q),                                        R)
+//                                 ------------------ x -----------------                                      -- z --
+//         = CmpUL(                AddL(MulL(ConvI2L(j),  K),          Q),                        MinL(Q_hi,      R))
+//                                 ------------------ x -----------------                             -- y --  -- z --
+// apply Lemma 1 to add ConvI2L-ConvL2I to both sides of CmpUL because they both fit into an int32_t ((2j) and (2k))
+//     LHS = CmpUL(ConvI2L(ConvL2I(AddL(MulL(ConvI2L(j),  K),          Q))),      ConvI2L(ConvL2I(MinL(Q_hi, R))))
+// apply Lemma 3 to transform to CmpU because both sides of CmpUL are int32_t values
+//         = CmpU (        ConvL2I(AddL(MulL(ConvI2L(j),  K),          Q)) ,              ConvL2I(MinL(Q_hi, R))
+// apply Lemma 4 twice to move the ConvL2I inwards
+//         = CmpU (   AddI(ConvL2I(     MulL(ConvI2L(j),  K)),         ConvL2I(Q)),       ConvL2I(MinL(Q_hi, R)))
+//         = CmpU (   AddI(MulI(     ConvL2I(ConvI2L(j)), ConvL2I(K)), ConvL2I(Q)),       ConvL2I(MinL(Q_hi, R)))
+// apply Lemma 2 to remove the ConvL2I-ConvI2L due to (JI) and simplify K due to (KI)
+//         = CmpU (   AddI(MulI(     j,                   K),          ConvL2I(Q)),       ConvL2I(MinL(Q_hi, R)))
+// we now add a minus 0 on Q and MinL()
+//         = CmpU(    AddI(MulI(     j,                   K), ConvL2I(SubL(Q, 0))),       ConvL2I(SubL(MinL(Q_hi, R), 0)))
+// and eventually insert the simplified L_clamp and R_clamp values
+//         = CmpU(    AddI(MulI(     j,                   K), ConvL2I(SubL(Q, L_clamp))), ConvL2I(SubL(R_clamp,       L_clamp)))
+// which is equivalent to the definition of RHS
+//
+//
+// We proved that
+//     LHS = RHS
+// and thus
+//     (LHS < 0) == (RHS < 0)
+//
+//
+// Case 3: 0 <= Q_lo < Q_hi
+// ========================
+// We can simplify the given clamp values:
+// L_clamp = MaxL(Q_lo, 0)
+//         = Q_lo
+// H_clamp = Q_hi < Q_lo ? max_jlong : Q_hi
+//         = Q_hi
+// R_clamp = MaxL(MinL(R, H_clamp), L_clamp)
+//         = MaxL(MinL(R, Q_hi), Q_lo)
+//
+// RHS = CmpU(AddI(MulI(j, K), ConvL2I(SubL(Q, L_clamp))), ConvL2I(SubL(R_clamp,                   L_clamp)))
+//     = CmpU(AddI(MulI(j, K), ConvL2I(SubL(Q, Q_lo))),    ConvL2I(SubL(MaxL(MinL(R, Q_hi), Q_lo), Q_lo)))
+//
+// Let's first look at both SubL of (Q-lo-hi)
+//     0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) < SubL(Q_hi, Q_lo) <= max_jint
+//
+// We see with (SubL-pos-no-overflow) and (Case 3) that
+//     SubL(Q_hi, Q_lo)
+// does not overflow the signed long domain. Therefore, adding
+//     Q_lo >= 0    (from Case 3)
+// to the right side
+//     AddL(SubL(Q_hi, Q_lo), Q_lo) = Q_hi
+// does not overflow the signed long domain and therefore adding
+//     Q_lo >= 0    (from Case 3)
+// to the left side SubL
+//     AddL(SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) Q_lo) < AddL(SubL(Q_hi, Q_lo), Q_lo)
+// also does not overflow the signed long domain (3a-no-overflow).
+//
+//
+// The form (Q-lo-hi)
+//    0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) < SubL(Q_hi, Q_lo) <= max_jint
+// can also be written as
+//     CmpL(     SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo),             SubL(Q_hi, Q_lo))        < 0
+// with (3a-no-overflow), we can apply Lemma 5 and add Q_lo to both sides without overflow
+//     CmpL(AddL(SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo), Q_lo), AddL(SubL(Q_hi, Q_lo), Q_lo)) < 0
+// cancel out the Q_lo terms
+//     CmpL(          AddL(MulL(ConvI2L(j), K), Q),                         Q_hi)               < 0
+// and see that
+//     AddL(MulL(ConvI2L(j), K), Q) < Q_hi    (3a)
+//
+//
+// From (Q-lo-hi)
+//     0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo)
+// we see that neither adding Q_lo to the left side
+//     AddL(0, Q_lo) = Q_lo
+// nor to the right side (3a-no-overflow)
+//     AddL(SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo), Q_lo)
+// can overflow the signed long domain (3b-no-overflow).
+//
+//
+// The form (Q-lo-hi)
+//     0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) < SubL(Q_hi, Q_lo) <= max_jint
+// can also be written as
+//     CmpL(     0,             SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo))        <= 0
+// with (3b-no-overflow), we can apply Lemma 5 and add Q_lo to both sides without overflow
+//     CmpL(AddL(0, Q_lo), AddL(SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo), Q_lo)) <= 0
+// cancel out the Q_lo terms and simplify
+//     CmpL(        Q_lo , AddL(          MulL(ConvI2L(j), K), Q))               <= 0
+// and seee that
+//     AddL(MulL(ConvI2L(j), K), Q) >= Q_lo    (3b)
+//
+//
+// Putting (3a) and (3b) together, we see that
+//     0 <= Q_lo <= AddL(MulL(ConvI2L(j), K), Q) < Q_hi    (3c)
+//
+// Looking at the definition of LHS
+//     LHS = CmpUL(AddL(MulL(ConvI2L(j), K), Q), R)
+// we have 3 cases for R with respect to Q_lo and Q_hi:
+//     3-R1: 0 <= R <= Q_lo
+//     3-R2: 0 <= Q_lo < R < Q_hi
+//     3-R3: 0 <= Q_lo < Q_hi <= R
+//
+// We need to prove for all three cases that (LHS < 0) == (RHS < 0)
+//
+// 3-R1: 0 <= R <= Q_lo
+// --------------------
+// Combining (3-R1) and (3c), we have
+//     0 <= R <= Q_lo <= AddL(MulL(ConvI2L(j), K), Q) < Q_hi
+// and conclude
+//     LHS =  CmpUL(AddL(MulL(ConvI2L(j), K), Q), R)
+//         >= 0
+//
+// From the definition of RHS
+//     RHS =  CmpU(AddI(MulI(j, K), ConvL2I(SubL(Q, Q_lo))), ConvL2I(SubL(MaxL(MinL(R, Q_hi), Q_lo), Q_lo)))
+// we know from (3-R1) that R < Q_hi:
+//     RHS =  CmpU(AddI(MulI(j, K), ConvL2I(SubL(Q, Q_lo))), ConvL2I(SubL(MaxL(     R       , Q_lo), Q_lo)))
+// and R <= Q_lo:
+//     RHS =  CmpU(AddI(MulI(j, K), ConvL2I(SubL(Q, Q_lo))), ConvL2I(SubL(                    Q_lo , Q_lo)))
+//         =  CmpU(AddI(MulI(j, K), ConvL2I(SubL(Q, Q_lo))), 0)
+//         =  CmpU(c                                       , 0)
+//         >= 0     (apply (CmpU-gte-zero))
+//
+//
+// We showed that
+//     LHS >= 0
+// and
+//     RHS >= 0
+// and therefore proved that
+//     (LHS < 0) == (RHS < 0) == false
+//
+//
+// 3-R2: 0 <= Q_lo < R < Q_hi
+// --------------------------
+// From (Q-lo-hi)
+//     0 <=                SubL(Q_hi, Q_lo) <= max_jint
+// and (3-R2), we see that subtracting Q_lo from R
+//     0 < SubL(R, Q_lo) < SubL(Q_hi, Q_lo) <= max_jint    (3d)
+// does not overflow the unsigned long domain (3-R2a-no-overflow).
+//
+// Further, we know from (3c)
+//     0 <= Q_lo <=                                     AddL(MulL(ConvI2L(j), K), Q)
+// that subtracting Q_lo
+//     0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) <= AddL(MulL(ConvI2L(j), K), Q)
+// does also not overflow the unsigned long domain (3-R2b-no-overflow).
+//
+// We can now apply several lemmas and transformations to show the equivalence of LHS and RHS
+//     LHS = CmpUL(                     AddL(MulL(ConvI2L(j),  K), Q),                                            R)
+// apply Lemma 6 to add SubL to both sides because both SubL do not overflow ((3-R2a-no-overflow) and (3-R2b-no-overflow))
+//     LHS = CmpUL(                SubL(AddL(MulL(ConvI2L(j),  K), Q), Q_lo),                                SubL(R, Q_lo))
+// apply Lemma 1 to add ConvI2L-ConvL2I because both sides of CmpUL are int32_t values ((Q-lo-hi) + (3d))
+//     LHS = CmpUL(ConvI2L(ConvL2I(SubL(AddL(MulL(ConvI2L(j),  K), Q), Q_lo)), ConvI2L(              ConvL2I(SubL(R, Q_lo)))))
+// apply Lemma 3 to transform to CmpU because both sides of CmpUL are int32_t values
+//     LHS = CmpU (ConvL2I(        SubL(AddL(MulL(ConvI2L(j),  K), Q), Q_lo)),                       ConvL2I(SubL(R, Q_lo)))
+// apply Lemma 4 twice to move the ConvL2I inwards
+//     LHS = CmpU (AddI(ConvL2I(             MulL(ConvI2L(j),  K        )), ConvL2I(SubL(Q, Q_lo))), ConvL2I(SubL(R, Q_lo)))
+//         = CmpU (AddI(MulI(ConvL2I(             ConvI2L(j)), ConvL2I(K)), ConvL2I(SubL(Q, Q_lo))), ConvL2I(SubL(R, Q_lo)))
+// apply Lemma 2 to remove the ConvL2I-ConvI2L due to (JI) and simplify K due to (KI)
+//     LHS = CmpU (AddI(MulI(                             j,   K),          ConvL2I(SubL(Q, Q_lo))), ConvL2I(SubL(R, Q_lo)))
+// and space it differently
+//     LHS = CmpU (AddI(MulI(j, K), ConvL2I(SubL(Q, Q_lo))), ConvL2I(SubL(          R              , Q_lo)))
+// apply R > Q_lo (3-R2) to add an equivalent MaxL for R
+//     LHS = CmpU (AddI(MulI(j, K), ConvL2I(SubL(Q, Q_lo))), ConvL2I(SubL(MaxL(     R       , Q_lo), Q_lo)))
+// apply R < Q_hi (3-R2) to add an equivlanet MinL for R
+//     LHS = CmpU (AddI(MulI(j, K), ConvL2I(SubL(Q, Q_lo))), ConvL2I(SubL(MaxL(MinL(R, Q_hi), Q_lo), Q_lo)))
+// which is equivalent to the definition of RHS
+//
+//
+// We proved that
+//     LHS = RHS
+// and thus
+//     (LHS < 0) == (RHS < 0)
+//
+//
+// 3-R3: 0 <= Q_lo < Q_hi <= R
+// --------------------------
+// From (3-R3) and (3c), we know that
+//     0 <= AddL(MulL(ConvI2L(j), K), Q) < Q_hi <= R
+//     0 <= AddL(MulL(ConvI2L(j), K), Q) <         R
+// and therefore
+//     LHS = CmpUL(AddL(MulL(ConvI2L(j), K), Q), R)
+//         < 0
+//
+//
+// From the definition of
+//     RHS = CmpU(AddI(MulI(j, K), ConvL2I(SubL(Q, Q_lo))), ConvL2I(SubL(MaxL(MinL(R, Q_hi), Q_lo), Q_lo)))
+// we know from (3-R3) that R >= Q_hi:
+//     RHS = CmpU(AddI(MulI(j, K), ConvL2I(SubL(Q, Q_lo))), ConvL2I(SubL(MaxL(        Q_hi,  Q_lo), Q_lo)))
+// and Q_lo < Q_hi:
+//     RHS = CmpU(AddI(MulI(j, K), ConvL2I(SubL(Q, Q_lo))), ConvL2I(SubL(             Q_hi,         Q_lo)))
+// apply Lemma 2 to j due to (JI)
+//     RHS = CmpU(AddI(MulI(ConvL2I(ConvI2L(j)), K),        ConvL2I(SubL(Q, Q_lo))), ConvL2I(SubL(Q_hi, Q_lo)))
+// apply Lemma 4 twice to move the ConvL2I outwards
+//     RHS = CmpU(AddI(ConvL2I(MulL(ConvI2L(j), K)),        ConvL2I(SubL(Q, Q_lo))), ConvL2I(SubL(Q_hi, Q_lo)))
+//           CmpU(ConvL2I(AddL(MulL(ConvI2L(j), K),             SubL(Q,     Q_lo))), ConvL2I(SubL(Q_hi, Q_lo)))
+//                             ------- x --------                 -- y --  -- z --
+// reassociated AddL/SubL
+//     AddL(x, SubL(y, z)) = SubL(AddL(x, y), z)
+// and space it differently as
+//     RHS = CmpU (ConvL2I(        SubL(AddL(MulL(ConvI2L(j), K),  Q),   Q_lo)),  ConvL2I(        SubL(Q_hi, Q_lo)))
+//                                           ------- x -------- -- y -- -- z --
+// apply Lemma 3 to transform to CmpUL form because both sides are int32_t values due to (Q-lo-hi)
+//     RHS = CmpUL(ConvI2L(ConvL2I(SubL(AddL(MulL(ConvI2L(j), K),  Q),   Q_lo))), ConvI2L(ConvL2I(SubL(Q_hi, Q_lo))))
+// apply Lemma 1 to remove both ConvI2L-ConvL2I because the inner values are int32_t due to (Q-lo-hi)
+//     RHS = CmpUL(                SubL(AddL(MulL(ConvI2L(j), K),  Q),   Q_lo),                   SubL(Q_hi, Q_lo))
+// and see with (Q-lo-hi) that
+//     RHS < 0
+//
+// We showed that
+//     LHS < 0
+// and
+//     RHS < 0
+// and therefore proved that
+//     (LHS < 0) == (RHS < 0) == true
+//
+//
+// Case 4: Q_hi < 0 < Q_lo
+// =======================
+// We can simplify the given clamp values:
+// L_clamp = MaxL(Q_lo, 0)
+//         = Q_lo
+// H_clamp = Q_hi < Q_lo ? max_jlong : Q_hi
+//         = max_jlong
+// R_clamp = MaxL(MinL(R, H_clamp),   L_clamp)
+//         = MaxL(MinL(R, max_jlong), Q_lo)
+//         = MaxL(R, Q_lo)    (because R <= max_jlong (R0))
+//
+// And insert them into the definition of
+//     RHS = CmpU(AddI(MulI(                j,   K), ConvL2I(SubL(Q, L_clamp))), ConvL2I(SubL(R_clamp,       L_clamp)))
+//         = CmpU(AddI(MulI(                j,   K), ConvL2I(SubL(Q, Q_lo)),     ConvL2I(SubL(MaxL(R, Q_lo), Q_lo))))
+// apply Lemma 2 to add ConvL2I-ConvI2L due to (JI)
+//     RHS = CmpU(AddI(MulI(ConvL2I(ConvI2L(j)), K), ConvL2I(SubL(Q, Q_lo)),     ConvL2I(SubL(MaxL(R, Q_lo), Q_lo)))
+// apply Lemma 4 twice to move the ConvL2I outwards:
+//     RHS = CmpU(AddI(ConvL2I(MulL(ConvI2L(j), K)), ConvL2I(SubL(Q, Q_lo)),     ConvL2I(SubL(MaxL(R, Q_lo), Q_lo)))
+//         = CmpU(ConvL2I(AddL(MulL(ConvI2L(j), K),      SubL(Q,     Q_lo))),    ConvL2I(SubL(MaxL(R, Q_lo), Q_lo)))
+//                             ------- x --------          -- y --  -- z --
+// reassociate AddL/SubL
+//     AddL(x, SubL(y, z)) = SubL(AddL(x, y), z)
+// and space it differently as
+//     RHS = CmpU(ConvL2I(         SubL(AddL(MulL(ConvI2L(j), K),     Q),    Q_lo)),  C onvL2I(SubL(MaxL(R, Q_lo), Q_lo)))
+//                                           ------- x --------    -- y --  -- z --
+// apply Lemma 3 to transform to CmpUL form because both sides are int32_t values with ConvL2I
+//     RHS = CmpUL(ConvI2L(ConvL2I(SubL(AddL(MulL(ConvI2L(j), K),     Q),    Q_lo))), ConvI2L(ConvL2I(SubL(MaxL(R, Q_lo), Q_lo))))
+// apply Lemma 1 to remove the left ConvI2L-ConvL2I because the inner value is int32_t due to (Q-lo-hi)
+//     RHS = CmpUL(                SubL(AddL(MulL(ConvI2L(j), K),     Q),    Q_lo),   ConvI2L(ConvL2I(SubL(MaxL(R, Q_lo), Q_lo))))
+//
+//
+// To remove the right-side ConvI2L-ConvL2I, we first need to show that
+//     SubL(MaxL(R, Q_lo), Q_lo)
+// is an int32_t value
+//
+// SubL is an int32_t
+// ------------------
+// (Case 4)
+//     Q_hi < 0 < Q_lo
+// is equivalent to
+//     0 <u Q_lo <=u max_jlong <u Q_hi    (4a)
+//
+// It follows that
+//     UL(Q_hi) - UL(Q_lo) >u 0
+// does not overflow the unsigned long domain and thus
+//     UL(Q_hi) - UL(Q_lo) = UL(SubL(Q_hi, Q_lo))    (4b)
+//
+// It also follows that
+//        Q_hi u> max_jlong
+//     UL(Q_hi) > max_jlong    (4c)
+//
+// From (R0)
+//     0 <= R    <= max_jlong
+// and (Case 4)
+//     0 <= Q_lo <= max_jlong
+// we see that
+//     0 <= MaxL(R, Q_lo) <= max_jlong    (4d)
+//
+// We notice that
+//     0 < Q_lo <= MaxL(R, Q_lo)
+// which means that
+//     0 <= SubL(MaxL(R, Q_lo), Q_lo)
+// does not overflow the unsigned long domain (4b-no-overflow)
+//
+//
+// With (4b-no-overflow), we get
+//     0 <= SubL(MaxL(R, Q_lo), Q_lo)
+//       =  UL(SubL(MaxL(R, Q_lo), Q_lo))
+//       =  UL(MaxL(R, Q_lo)) - UL(Q_lo)
+//       <= max_jlong - UL(Q_lo)   (apply (4d))
+//       <  UL(Q_hi)  - UL(Q_lo)   (apply (4c))
+//       =  UL(SubL(Q_hi, Q_lo))   (apply (4b))
+//       <= UL(max_jint)           (apply (Q-lo-hi))
+//       =     max_jint
+// and thus showed that
+//       0 <= SubL(MaxL(R, Q_lo), Q_lo) < max_jint    (4e)
+// indeed fits into an int32_t.
+//
+//
+// Thus, we can apply Lemma 1 to remove the second ConvI2L-ConvL2I as well
+//     RHS = CmpUL(SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo), ConvI2L(ConvL2I(SubL(MaxL(R, Q_lo), Q_lo))))
+//     RHS = CmpUL(SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo),                 SubL(MaxL(R, Q_lo), Q_lo))
+//
+// We now want to remove the SubL on both sides with Lemma 6. We already showed with (4e) that the right SubL does
+// not overflow. Which leaves us by showing that the left SubL does not overflow.
+//
+//
+// No Overflow of Left SubL
+// ------------------------
+// Consider the subtraction
+//     UL(x - Q_lo)
+// which only overflows if
+//     x <u Q_lo
+// Assume such an overflow. We know from (4a)
+//     0 <u Q_lo <u= max_jlong
+// and thus
+//     0 <=u x <u Q_lo <=u max_jlong
+// which is the same as
+//     0 <=  x <  Q_lo <=  max_jlong
+// because both are in the non-negative signed long range. Therefore,
+//     SubL(x, Q_lo) < 0    (4f)
+//
+// From (Q-lo-hi), we know that
+//     0 <= SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo)
+// which is a contradiction to (4f) when setting
+//     x = AddL(MulL(ConvI2L(j), K), Q).
+//
+// By contraposition, we conclude that SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) cannot overflow (4c-no-overflow).
+//
+//
+// We showed that both SubL of the RHS expression
+//     RHS = CmpUL(SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo), SubL(MaxL(R, Q_lo), Q_lo))
+// do not overflow which allows us to remove the SubL with Lemma 6
+//     RHS = CmpUL(     AddL(MulL(ConvI2L(j), K), Q),             MaxL(R, Q_lo))    (4g)
+//
+// We have two cases for R with respect to Q_lo:
+//     4-R1: R >= Q_lo
+//     4-R2: R < Q_lo
+//
+// We need to prove for both cases that (LHS < 0) == (RHS < 0)
+//
+// 4-R1: R >= Q_lo
+// ---------------
+// Starting from (4g)
+//     RHS = CmpUL(AddL(MulL(ConvI2L(j), K), Q), MaxL(R, Q_lo))
+//         = CmpUL(AddL(MulL(ConvI2L(j), K), Q), R)
+//         = LHS
+//
+// which implies (LHS < 0) == (RHS < 0)
+//
+// 4-R2: R < Q_lo
+// ---------------
+// Starting from (4g)
+//     RHS = CmpUL(AddL(MulL(ConvI2L(j), K), Q), MaxL(R, Q_lo))
+//         = CmpUL(AddL(MulL(ConvI2L(j), K), Q), Q_lo)
+//
+// From (4c-no-overflow), we know, that
+//     SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo)
+// does not overflow and with (Q-lo-hi)
+//     0 <  SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) <  max_jint
+// it follows that
+//     0 <u SubL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) <u max_jint
+// which means that
+//     AddL(MulL(ConvI2L(j), K), Q) >=u Q_lo    (4h)
+// must hold and therefore
+//     RHS = CmpUL(AddL(MulL(ConvI2L(j), K), Q), Q_lo) >= 0
+//
+// From (4-R2) and (R0) we know
+//     0 <= R < Q_lo
+// which is the same as
+//     R <u Q_lo
+//
+// Using (4h), we get
+//     R <u Q_lo <=u AddL(MulL(ConvI2L(j), K), Q)    (4i)
+//
+// and finally with (4i)
+//     LHS =  CmpUL(AddL(MulL(ConvI2L(j), K), Q), R)
+//         > 0
+//
+// We showed that
+//     LHS > 0
+// and
+//     RHS >= 0
+// and therefore proved that
+//     (LHS < 0) == (RHS < 0) == false
+//
+// We proved that the transformation is valid under the stated pre-conditions.
 void PhaseIdealLoop::transform_long_range_checks(int stride_con, const Node_List &range_checks, Node* outer_phi,
                                                  Node* inner_iters_actual_int, Node* inner_phi,
                                                  Node* iv_add, LoopNode* inner_head) {
-  Node* long_zero = _igvn.longcon(0);
-  set_ctrl(long_zero, C->root());
-  Node* int_zero = _igvn.intcon(0);
-  set_ctrl(int_zero, this->C->root());
-  Node* long_one = _igvn.longcon(1);
-  set_ctrl(long_one, this->C->root());
-  Node* int_stride = _igvn.intcon(checked_cast<int>(stride_con));
-  set_ctrl(int_stride, this->C->root());
+  Node* long_zero = longcon(0);
+  Node* int_zero = intcon(0);
+  Node* long_one = longcon(1);
+  Node* int_stride = intcon(checked_cast<int>(stride_con));
 
   for (uint i = 0; i < range_checks.size(); i++) {
     ProjNode* proj = range_checks.at(i)->as_Proj();
@@ -1281,154 +2252,195 @@ void PhaseIdealLoop::transform_long_range_checks(int stride_con, const Node_List
       // could be shared and have already been taken care of
       continue;
     }
-    bool short_scale = false;
-    bool ok = is_scaled_iv_plus_offset(rc_cmp->in(1), iv_add, T_LONG, &scale, &offset, &short_scale);
+    bool ok = is_scaled_iv_plus_offset(rc_cmp->in(1), iv_add, T_LONG, &scale, &offset);
     assert(ok, "inconsistent: was tested before");
+    // Because is_scaled_iv_plus_offset is successful, we know that
+    // rc_cmp->in(1) is semantically equivalent to either:
+    //   AddL(MulL(iv_add,          scale), offset),     if iv_add is long; or
+    //   AddL(MulL(ConvI2L(iv_add), scale), offset),     if iv_add is int.
+    // See the equivalence proof in PhaseIdealLoop::is_scaled_iv_plus_offset and
+    // functions called therein.
     Node* range = rc_cmp->in(2);
     Node* c = rc->in(0);
     Node* entry_control = inner_head->in(LoopNode::EntryControl);
 
     Node* R = range;
-    Node* K = _igvn.longcon(scale);
-    set_ctrl(K, this->C->root());
-
+    Node* K = longcon(scale);
     Node* L = offset;
-
-    if (short_scale) {
-      // This converts:
-      // (int)i*K + L <u64 R
-      // with K an int into:
-      // i*(long)K + L <u64 unsigned_min((long)max_jint + L + 1, R)
-      // to protect against an overflow of (int)i*K
-      //
-      // Because if (int)i*K overflows, there are K,L where:
-      // (int)i*K + L <u64 R is false because (int)i*K+L overflows to a negative which becomes a huge u64 value.
-      // But if i*(long)K + L is >u64 (long)max_jint and still is <u64 R, then
-      // i*(long)K + L <u64 R is true.
-      //
-      // As a consequence simply converting i*K + L <u64 R to i*(long)K + L <u64 R could cause incorrect execution.
-      //
-      // It's always true that:
-      // (int)i*K <u64 (long)max_jint + 1
-      // which implies (int)i*K + L <u64 (long)max_jint + 1 + L
-      // As a consequence:
-      // i*(long)K + L <u64 unsigned_min((long)max_jint + L + 1, R)
-      // is always false in case of overflow of i*K
-      //
-      // Note, there are also K,L where i*K overflows and
-      // i*K + L <u64 R is true, but
-      // i*(long)K + L <u64 unsigned_min((long)max_jint + L + 1, R) is false
-      // So this transformation could cause spurious deoptimizations and failed range check elimination
-      // (but not incorrect execution) for unlikely corner cases with overflow.
-      // If this causes problems in practice, we could maybe direct execution to a post-loop, instead of deoptimizing.
-      Node* max_jint_plus_one_long = _igvn.longcon((jlong)max_jint + 1);
-      set_ctrl(max_jint_plus_one_long, C->root());
-      Node* max_range = new AddLNode(max_jint_plus_one_long, L);
-      register_new_node(max_range, entry_control);
-      R = MaxNode::unsigned_min(R, max_range, TypeLong::POS, _igvn);
-      set_subtree_ctrl(R, true);
-    }
-
     Node* C = outer_phi;
 
-    // Start with 64-bit values:
-    //   i*K + L <u64 R
-    //   (C+j)*K + L <u64 R
-    //   j*K + Q <u64 R    where Q = Q_first = C*K+L
+
+    // We start from the long range check:
+    //     (i * K) + L <u64 R
+    // where
+    //     i = outer_phi + inner_phi =
+    //         C         + j
+    // and get
+    //     i       * K       + L <u64 R
+    //     (C + j) * K       + L <u64 R
+    //     (j * K) + (C * K) + L <u64 R
+    //               ==== Q ====
+    //     (j * K) + Q           <u64 R
+    // which matches our definition of (LHS):
+    //     LHS = CmpUL(AddL(MulL(ConvI2L(j), K), Q), R)
+    // with
+    //     Q = (C * K) + L
+    //
+    // We now define everything needed to get the proven equivalent int range check form (RHS):
+    //     RHS = CmpU(AddI(MulI(j, K), ConvL2I(SubL(Q, L_clamp))), ConvL2I(SubL(R_clamp, L_clamp)))
+    //
+    // We need to compute:
+    // - R_clamp = MaxL(MinL(R, H_clamp), L_clamp)
+    // - L_clamp = MaxL(Q_lo, 0)
+    // - H_clamp = Q_hi < Q_lo ? max_jlong : Q_hi
+    // - Q       = (C * K) + L
+    // - Q_lo    = P_lo + Q
+    // - Q_hi    = P_hi + Q
+    // - P_lo    = The smallest value of "j * K"
+    // - P_hi    = The largest  value of "j * K" plus 1
+
+    // Let's start with computing Q_lo and Q_hi from P_lo and P_hi.
+    //
+    // We first compute the endpoints Q_first and Q_last of the range of values "j * K + Q" that satisfy the long range check.
+    //
+    // First iteration, j = 0:
+    //     Q_first = (j * K) + Q
+    //             = (0 * K)   Q
+    //             = Q
+    //             = (C * K) + L    (def. of Q)
     Node* Q_first = new MulLNode(C, K);
     register_new_node(Q_first, entry_control);
     Q_first = new AddLNode(Q_first, L);
     register_new_node(Q_first, entry_control);
 
-    // Compute endpoints of the range of values j*K + Q.
-    //  Q_min = (j=0)*K + Q;  Q_max = (j=B_2)*K + Q
-    Node* Q_min = Q_first;
+    // Last iteration, j = last, where
+    //     last = ((iter_count - 1) * stride + init)
+    //          = ( iter_count      * stride + init)                      - stride
+    //          = LoopLimitNode(init, limit,                  stride    ) - stride
+    //          = LoopLimitNode(0,    inner_iters_actual_int, int_stride) - stride
+    // which is used to get
+    //     Q_last  = (j * K)    + Q
+    //             = (last * K) + Q
+    //             = (LoopLimitNode(0, inner_iters_actual_int, int_stride) - stride * K) + Q              (def. of last)
+    //             = (LoopLimitNode(0, inner_iters_actual_int, int_stride) - stride * K) + (C * K) + L    (def. of Q)
+    //             = (LoopLimitNode(0, inner_iters_actual_int, int_stride) - stride * K) + Q_first        (def. of Q_first)
+    Node* last = new LoopLimitNode(this->C, int_zero, inner_iters_actual_int, int_stride);
+    register_new_node(last, entry_control);
+    last = new SubINode(last, int_stride);
+    register_new_node(last, entry_control);
+    last = new ConvI2LNode(last);
+    register_new_node(last, entry_control);
 
-    // Compute the exact ending value B_2 (which is really A_2 if S < 0)
-    Node* B_2 = new LoopLimitNode(this->C, int_zero, inner_iters_actual_int, int_stride);
-    register_new_node(B_2, entry_control);
-    B_2 = new SubINode(B_2, int_stride);
-    register_new_node(B_2, entry_control);
-    B_2 = new ConvI2LNode(B_2);
-    register_new_node(B_2, entry_control);
+    Node* Q_last = new MulLNode(last, K);
+    register_new_node(Q_last, entry_control);
+    Q_last = new AddLNode(Q_last, Q_first);
+    register_new_node(Q_last, entry_control);
 
-    Node* Q_max = new MulLNode(B_2, K);
-    register_new_node(Q_max, entry_control);
-    Q_max = new AddLNode(Q_max, Q_first);
-    register_new_node(Q_max, entry_control);
-
+    // We define Q_lo and Q_hi now from Q_first, Q_last, P_lo, and P_hi:
+    //
+    // If Q_first < Q_last (which is the case if scale * stride_con > 0):
+    //     Q_lo = P_lo  + Q    (def. Q_lo)
+    //          = 0 * K + Q    (def. P_lo)
+    //          =         Q
+    //          = Q_first
+    // and
+    //     Q_hi = P_hi        + Q     (def. Q_hi)
+    //          = last * K + 1 + Q    (def. P_hi)
+    //          = last * K + Q + 1
+    //          = Q_last      + 1
+    // If Q_first > Q_last (which is the case if scale * stride_con < 0):
+    //     Q_lo = P_lo    + Q     (def. Q_lo)
+    //          = last * K + Q    (def. P_lo)
+    //          = Q_last
+    // and
+    //     Q_hi = P_hi      + Q    (def. Q_hi)
+    //          = 0 * K + 1 + Q    (def. P_hi)
+    //          = 0 * K + Q + 1
+    //          = Q_first   + 1
+    Node* Q_lo = Q_first;
+    Node* Q_hi = Q_last;
     if (scale * stride_con < 0) {
-      swap(Q_min, Q_max);
+      swap(Q_lo, Q_hi);
     }
-    // Now, mathematically, Q_max > Q_min, and they are close enough so that (Q_max-Q_min) fits in 32 bits.
 
-    // L_clamp = Q_min < 0 ? 0 : Q_min
-    Node* Q_min_cmp = new CmpLNode(Q_min, long_zero);
-    register_new_node(Q_min_cmp, entry_control);
-    Node* Q_min_bool = new BoolNode(Q_min_cmp, BoolTest::lt);
-    register_new_node(Q_min_bool, entry_control);
-    Node* L_clamp = new CMoveLNode(Q_min_bool, Q_min, long_zero, TypeLong::LONG);
+    // Q_lo is now correct. Add plus one to get the correct Q_hi value as defined above as well:
+    Q_hi = new AddLNode(Q_hi, long_one);
+    register_new_node(Q_hi, entry_control);
+
+    // Let's next define all clamp values:
+    //
+    // First, we compute
+    //    L_clamp = Q_lo < 0 ? 0 : Q_lo
+    Node* Q_lo_cmp = new CmpLNode(Q_lo, long_zero);
+    register_new_node(Q_lo_cmp, entry_control);
+    Node* Q_lo_bool = new BoolNode(Q_lo_cmp, BoolTest::lt);
+    register_new_node(Q_lo_bool, entry_control);
+    Node* L_clamp = new CMoveLNode(Q_lo_bool, Q_lo, long_zero, TypeLong::LONG);
     register_new_node(L_clamp, entry_control);
-    // (This could also be coded bitwise as L_clamp = Q_min & ~(Q_min>>63).)
+    // (This could also be coded bitwise as L_clamp = Q_lo & ~(Q_lo>>63).)
 
-    Node* Q_max_plus_one = new AddLNode(Q_max, long_one);
-    register_new_node(Q_max_plus_one, entry_control);
-
-    // H_clamp = Q_max+1 < Q_min ? max_jlong : Q_max+1
-    // (Because Q_min and Q_max are close, the overflow check could also be encoded as Q_max+1 < 0 & Q_min >= 0.)
-    Node* max_jlong_long = _igvn.longcon(max_jlong);
-    set_ctrl(max_jlong_long, this->C->root());
-    Node* Q_max_cmp = new CmpLNode(Q_max_plus_one, Q_min);
-    register_new_node(Q_max_cmp, entry_control);
-    Node* Q_max_bool = new BoolNode(Q_max_cmp, BoolTest::lt);
-    register_new_node(Q_max_bool, entry_control);
-    Node* H_clamp = new CMoveLNode(Q_max_bool, Q_max_plus_one, max_jlong_long, TypeLong::LONG);
+    // Next, we compute
+    //     H_clamp = Q_hi< Q_lo ? max_jlong : Q_hi
+    Node* max_jlong_long = longcon(max_jlong);
+    Node* Q_hi_cmp = new CmpLNode(Q_hi, Q_lo);
+    register_new_node(Q_hi_cmp, entry_control);
+    Node* Q_hi_bool = new BoolNode(Q_hi_cmp, BoolTest::lt);
+    register_new_node(Q_hi_bool, entry_control);
+    Node* H_clamp = new CMoveLNode(Q_hi_bool, Q_hi, max_jlong_long, TypeLong::LONG);
     register_new_node(H_clamp, entry_control);
-    // (This could also be coded bitwise as H_clamp = ((Q_max+1)<<1 | M)>>>1 where M = (Q_max+1)>>63 & ~Q_min>>63.)
+    // (This could also be coded bitwise as H_clamp = ((Q_hi)<<1 | M)>>>1 where M = (Q_hi)>>63 & ~Q_lo>>63.)
 
-    // R_2 = clamp(R, L_clamp, H_clamp) - L_clamp
-    // that is:  R_2 = clamp(R, L_clamp=0, H_clamp=Q_max)      if Q_min < 0
-    // or else:  R_2 = clamp(R, L_clamp,   H_clamp) - Q_min    if Q_min >= 0
-    // and also: R_2 = clamp(R, L_clamp,   Q_max+1) - L_clamp  if Q_min < Q_max+1 (no overflow)
-    // or else:  R_2 = clamp(R, L_clamp, *no limit*)- L_clamp  if Q_max+1 < Q_min (overflow)
-    Node* R_2 = clamp(R, L_clamp, H_clamp);
-    R_2 = new SubLNode(R_2, L_clamp);
-    register_new_node(R_2, entry_control);
-    R_2 = new ConvL2INode(R_2, TypeInt::POS);
-    register_new_node(R_2, entry_control);
+    // Finally, we compute
+    //     R_clamp = MaxL(MinL(R, H_clamp), L_clamp)
+    Node* R_clamp = clamp(R, L_clamp, H_clamp);
 
-    // L_2 = Q_first - L_clamp
-    // We are subtracting L_clamp from both sides of the <u32 comparison.
-    // If S*K>0, then Q_first == 0 and the R.C. expression at -L_clamp and steps upward to Q_max-L_clamp.
-    // If S*K<0, then Q_first != 0 and the R.C. expression starts high and steps downward to Q_min-L_clamp.
-    Node* L_2 = new SubLNode(Q_first, L_clamp);
-    register_new_node(L_2, entry_control);
-    L_2 = new ConvL2INode(L_2, TypeInt::INT);
-    register_new_node(L_2, entry_control);
+    // Now we have everything together to transform the long range check:
+    //     (i * K) + L           <u64 R
+    // which we rewrote above to (LHS)
+    //     (j * K) + Q           <u64 R
+    // to an int range check
+    //     (j * K) + L2          <u32 R2
+    // where we define L2 and R2 in such a way that
+    //     (j * K) + Q - L_clamp <u32 R_clamp - L_clamp
+    //               ---- L2 ---      ------- R2 ------
+    // which matches our definition of (RHS):
+    //     RHS = CmpU(AddI(MulI(j, K), ConvL2I(SubL(Q, L_clamp))), ConvL2I(SubL(R_clamp, L_clamp)))
 
-    // Transform the range check using the computed values L_2/R_2
-    // from:   i*K + L   <u64 R
-    // to:     j*K + L_2 <u32 R_2
-    // that is:
-    //   (j*K + Q_first) - L_clamp <u32 clamp(R, L_clamp, H_clamp) - L_clamp
-    K = _igvn.intcon(checked_cast<int>(scale));
-    set_ctrl(K, this->C->root());
+    // Let's start with
+    //     R2 = R_clamp                         - L_clamp
+    //        = MaxL(MinL(R, H_clamp), L_clamp) - L_clamp
+    Node* R2 = new SubLNode(R_clamp, L_clamp);
+    register_new_node(R2, entry_control);
+    R2 = new ConvL2INode(R2, TypeInt::POS);
+    register_new_node(R2, entry_control);
+
+    // Then
+    //     L2 = Q       - L_clamp
+    //        = Q_first - L_clamp
+    Node* L2 = new SubLNode(Q_first, L_clamp);
+    register_new_node(L2, entry_control);
+    L2 = new ConvL2INode(L2, TypeInt::INT);
+    register_new_node(L2, entry_control);
+
+    // And finally put the int range check together:
+    //     (j * K) + L2 <u32 R2
+    K = intcon(checked_cast<int>(scale));
     Node* scaled_iv = new MulINode(inner_phi, K);
     register_new_node(scaled_iv, c);
-    Node* scaled_iv_plus_offset = new AddINode(scaled_iv, L_2);
+    Node* scaled_iv_plus_offset = new AddINode(scaled_iv, L2);
     register_new_node(scaled_iv_plus_offset, c);
 
-    Node* new_rc_cmp = new CmpUNode(scaled_iv_plus_offset, R_2);
+    Node* new_rc_cmp = new CmpUNode(scaled_iv_plus_offset, R2);
     register_new_node(new_rc_cmp, c);
 
     _igvn.replace_input_of(rc_bol, 1, new_rc_cmp);
   }
 }
 
-Node* PhaseIdealLoop::clamp(Node* R, Node* L, Node* H) {
-  Node* min = MaxNode::signed_min(R, H, TypeLong::LONG, _igvn);
+Node* PhaseIdealLoop::clamp(Node* R, Node* L_clamp, Node* H_clamp) {
+  Node* min = MaxNode::signed_min(R, H_clamp, TypeLong::LONG, _igvn);
   set_subtree_ctrl(min, true);
-  Node* max = MaxNode::signed_max(L, min, TypeLong::LONG, _igvn);
+  Node* max = MaxNode::signed_max(L_clamp, min, TypeLong::LONG, _igvn);
   set_subtree_ctrl(max, true);
   return max;
 }
@@ -1762,8 +2774,23 @@ bool PhaseIdealLoop::is_counted_loop(Node* x, IdealLoopTree*&loop, BasicType iv_
   // =================================================
   // ---- SUCCESS!   Found A Trip-Counted Loop!  -----
   //
+
+  if (x->Opcode() == Op_Region) {
+    // x has not yet been transformed to Loop or LongCountedLoop.
+    // This should only happen if we are inside an infinite loop.
+    // It happens like this:
+    //   build_loop_tree -> do not attach infinite loop and nested loops
+    //   beautify_loops  -> does not transform the infinite and nested loops to LoopNode, because not attached yet
+    //   build_loop_tree -> find and attach infinite and nested loops
+    //   counted_loop    -> nested Regions are not yet transformed to LoopNodes, we land here
+    assert(x->as_Region()->is_in_infinite_subgraph(),
+           "x can only be a Region and not Loop if inside infinite loop");
+    // Come back later when Region is transformed to LoopNode
+    return false;
+  }
+
   assert(x->Opcode() == Op_Loop || x->Opcode() == Op_LongCountedLoop, "regular loops only");
-  C->print_method(PHASE_BEFORE_CLOOPS, 3);
+  C->print_method(PHASE_BEFORE_CLOOPS, 3, x);
 
   // ===================================================
   // We can only convert this loop to a counted loop if we can guarantee that the iv phi will never overflow at runtime.
@@ -1980,7 +3007,9 @@ bool PhaseIdealLoop::is_counted_loop(Node* x, IdealLoopTree*&loop, BasicType iv_
     // (1) Loop Limit Check Predicate is required because we could not statically prove that
     //     limit + final_correction = adjusted_limit - 1 + stride <= max_int
     assert(!x->as_Loop()->is_loop_nest_inner_loop(), "loop was transformed");
-    if (!ParsePredicates::is_loop_limit_check_predicate_proj(init_control)) {
+    const Predicates predicates(init_control);
+    const PredicateBlock* loop_limit_check_predicate_block = predicates.loop_limit_check_predicate_block();
+    if (!loop_limit_check_predicate_block->has_parse_predicate()) {
       // The Loop Limit Check Parse Predicate is not generated if this method trapped here before.
 #ifdef ASSERT
       if (TraceLoopLimitCheck) {
@@ -1992,10 +3021,8 @@ bool PhaseIdealLoop::is_counted_loop(Node* x, IdealLoopTree*&loop, BasicType iv_
       return false;
     }
 
-    ParsePredicateSuccessProj* loop_limit_check_parse_predicate_proj = init_control->as_IfTrue();
-    ParsePredicateNode* parse_predicate = loop_limit_check_parse_predicate_proj->in(0)->as_ParsePredicate();
-
-    if (!is_dominator(get_ctrl(limit), parse_predicate->in(0))) {
+    ParsePredicateNode* loop_limit_check_parse_predicate = loop_limit_check_predicate_block->parse_predicate();
+    if (!is_dominator(get_ctrl(limit), loop_limit_check_parse_predicate->in(0))) {
       return false;
     }
 
@@ -2010,7 +3037,7 @@ bool PhaseIdealLoop::is_counted_loop(Node* x, IdealLoopTree*&loop, BasicType iv_
       bol = new BoolNode(cmp_limit, BoolTest::ge);
     }
 
-    insert_loop_limit_check_predicate(loop_limit_check_parse_predicate_proj, cmp_limit, bol);
+    insert_loop_limit_check_predicate(init_control->as_IfTrue(), cmp_limit, bol);
   }
 
   // (2.3)
@@ -2022,8 +3049,8 @@ bool PhaseIdealLoop::is_counted_loop(Node* x, IdealLoopTree*&loop, BasicType iv_
                               (stride_con < 0 && init_t->lo_as_long() <= limit_t->hi_as_long());
 
   if (init_gte_limit && // (2.1)
-      ((bt == BoolTest::ne || init_plus_stride_could_overflow) && // (2.3)
-       !has_dominating_loop_limit_check(init_trip, limit, stride_con, iv_bt, init_control))) { // (2.2)
+     ((bt == BoolTest::ne || init_plus_stride_could_overflow) && // (2.3)
+      !has_dominating_loop_limit_check(init_trip, limit, stride_con, iv_bt, init_control))) { // (2.2)
     // (2) Iteration Loop Limit Check Predicate is required because neither (2.1), (2.2), nor (2.3) holds.
     // We use the following condition:
     // - stride > 0: init < limit
@@ -2033,7 +3060,9 @@ bool PhaseIdealLoop::is_counted_loop(Node* x, IdealLoopTree*&loop, BasicType iv_
     // a requirement). We transform the loop exit check by using a less-than-operator. By doing so, we must always
     // check that init < limit. Otherwise, we could have a different number of iterations at runtime.
 
-    if (!ParsePredicates::is_loop_limit_check_predicate_proj(init_control)) {
+    const Predicates predicates(init_control);
+    const PredicateBlock* loop_limit_check_predicate_block = predicates.loop_limit_check_predicate_block();
+    if (!loop_limit_check_predicate_block->has_parse_predicate()) {
       // The Loop Limit Check Parse Predicate is not generated if this method trapped here before.
 #ifdef ASSERT
       if (TraceLoopLimitCheck) {
@@ -2044,11 +3073,11 @@ bool PhaseIdealLoop::is_counted_loop(Node* x, IdealLoopTree*&loop, BasicType iv_
 #endif
       return false;
     }
-    ParsePredicateSuccessProj* loop_limit_check_parse_predicate_proj = init_control->as_IfTrue();
-    ParsePredicateNode* parse_predicate = init_control->in(0)->as_ParsePredicate();
 
-    if (!is_dominator(get_ctrl(limit), parse_predicate->in(0)) ||
-        !is_dominator(get_ctrl(init_trip), parse_predicate->in(0))) {
+    ParsePredicateNode* loop_limit_check_parse_predicate = loop_limit_check_predicate_block->parse_predicate();
+    Node* parse_predicate_entry = loop_limit_check_parse_predicate->in(0);
+    if (!is_dominator(get_ctrl(limit), parse_predicate_entry) ||
+        !is_dominator(get_ctrl(init_trip), parse_predicate_entry)) {
       return false;
     }
 
@@ -2063,7 +3092,7 @@ bool PhaseIdealLoop::is_counted_loop(Node* x, IdealLoopTree*&loop, BasicType iv_
       bol = new BoolNode(cmp_limit, BoolTest::gt);
     }
 
-    insert_loop_limit_check_predicate(loop_limit_check_parse_predicate_proj, cmp_limit, bol);
+    insert_loop_limit_check_predicate(init_control->as_IfTrue(), cmp_limit, bol);
   }
 
   if (bt == BoolTest::ne) {
@@ -2228,9 +3257,8 @@ bool PhaseIdealLoop::is_counted_loop(Node* x, IdealLoopTree*&loop, BasicType iv_
                          is_deleteable_safept(sfpt);
   IdealLoopTree* outer_ilt = nullptr;
   if (strip_mine_loop) {
-    outer_ilt = create_outer_strip_mined_loop(test, cmp, init_control, loop,
-                                              cl_prob, le->_fcnt, entry_control,
-                                              iffalse);
+    outer_ilt = create_outer_strip_mined_loop(init_control, loop, cl_prob, le->_fcnt,
+                                              entry_control, iffalse);
   }
 
   // Now setup a new CountedLoopNode to replace the existing LoopNode
@@ -2289,7 +3317,7 @@ bool PhaseIdealLoop::is_counted_loop(Node* x, IdealLoopTree*&loop, BasicType iv_
   }
 #endif
 
-  C->print_method(PHASE_AFTER_CLOOPS, 3);
+  C->print_method(PHASE_AFTER_CLOOPS, 3, l);
 
   // Capture bounds of the loop in the induction variable Phi before
   // subsequent transformation (iteration splitting) obscures the
@@ -2493,6 +3521,9 @@ void CountedLoopNode::dump_spec(outputStream *st) const {
   if (is_main_loop()) st->print("main of N%d", _idx);
   if (is_post_loop()) st->print("post of N%d", _main_idx);
   if (is_strip_mined()) st->print(" strip mined");
+  if (is_multiversion_fast_loop())         { st->print(" multiversion_fast"); }
+  if (is_multiversion_slow_loop())         { st->print(" multiversion_slow"); }
+  if (is_multiversion_delayed_slow_loop()) { st->print(" multiversion_delayed_slow"); }
 }
 #endif
 
@@ -2533,11 +3564,15 @@ const Type* LoopLimitNode::Value(PhaseGVN* phase) const {
     jlong trip_count = (limit_con - init_con + stride_m)/stride_con;
     jlong final_con  = init_con + stride_con*trip_count;
     int final_int = (int)final_con;
-    // The final value should be in integer range since the loop
-    // is counted and the limit was checked for overflow.
-    // Assert checks for overflow only if all input nodes are ConINodes, as during CCP
-    // there might be a temporary overflow from PhiNodes see JDK-8309266
-    assert((in(Init)->is_ConI() && in(Limit)->is_ConI() && in(Stride)->is_ConI()) ? final_con == (jlong)final_int : true, "final value should be integer");
+    // The final value should be in integer range in almost all cases,
+    // since the loop is counted and the limit was checked for overflow.
+    // There some exceptions, for example:
+    // - During CCP, there might be a temporary overflow from PhiNodes, see JDK-8309266.
+    // - During PhaseIdealLoop::split_thru_phi, the LoopLimitNode floats possibly far above
+    //   the loop and its predicates, and we might get constants on one side of the phi that
+    //   would lead to overflows. Such a code path would never lead us to enter the loop
+    //   because of the loop limit overflow check that happens after the LoopLimitNode
+    //   computation with overflow, but before we enter the loop, see JDK-8335747.
     if (final_con == (jlong)final_int) {
       return TypeInt::make(final_int);
     } else {
@@ -2560,12 +3595,10 @@ Node *LoopLimitNode::Ideal(PhaseGVN *phase, bool can_reshape) {
   if (stride_con == 1)
     return nullptr;  // Identity
 
-  if (in(Init)->is_Con() && in(Limit)->is_Con())
-    return nullptr;  // Value
-
   // Delay following optimizations until all loop optimizations
   // done to keep Ideal graph simple.
   if (!can_reshape || !phase->C->post_loop_opts_phase()) {
+    phase->C->record_for_post_loop_opts_igvn(this);
     return nullptr;
   }
 
@@ -2591,7 +3624,7 @@ Node *LoopLimitNode::Ideal(PhaseGVN *phase, bool can_reshape) {
     Node* stride_m = phase->intcon(stride_con - (stride_con > 0 ? 1 : -1));
     Node *range = phase->transform(new SubINode(in(Limit), in(Init)));
     Node *bias  = phase->transform(new AddINode(range, stride_m));
-    Node *trip  = phase->transform(new DivINode(0, bias, in(Stride)));
+    Node *trip  = phase->transform(new DivINode(nullptr, bias, in(Stride)));
     Node *span  = phase->transform(new MulINode(trip, in(Stride)));
     return new AddINode(span, in(Init)); // exact limit
   }
@@ -2620,7 +3653,7 @@ Node *LoopLimitNode::Ideal(PhaseGVN *phase, bool can_reshape) {
       Node* neg_stride   = phase->longcon(-stride_con);
       span = phase->transform(new AndLNode(bias, neg_stride));
     } else {
-      Node *trip  = phase->transform(new DivLNode(0, bias, stride));
+      Node *trip  = phase->transform(new DivLNode(nullptr, bias, stride));
       span = phase->transform(new MulLNode(trip, stride));
     }
     // Convert back to int
@@ -2697,6 +3730,20 @@ Node* CountedLoopNode::match_incr_with_optional_truncation(Node* expr, Node** tr
   }
 
   // failed
+  return nullptr;
+}
+
+IfNode* CountedLoopNode::find_multiversion_if_from_multiversion_fast_main_loop() {
+  assert(is_main_loop() && is_multiversion_fast_loop(), "must be multiversion fast main loop");
+  CountedLoopEndNode* pre_end = find_pre_loop_end();
+  if (pre_end == nullptr) { return nullptr; }
+  Node* pre_entry = pre_end->loopnode()->in(LoopNode::EntryControl);
+  const Predicates predicates(pre_entry);
+  IfTrueNode* before_predicates = predicates.entry()->isa_IfTrue();
+  if (before_predicates != nullptr &&
+      before_predicates->in(0)->in(1)->is_OpaqueMultiversioning()) {
+    return before_predicates->in(0)->as_If();
+  }
   return nullptr;
 }
 
@@ -2794,41 +3841,18 @@ SafePointNode* CountedLoopNode::outer_safepoint() const {
   return l->outer_safepoint();
 }
 
-Node* CountedLoopNode::skip_predicates_from_entry(Node* ctrl) {
-    while (ctrl != nullptr && ctrl->is_Proj() && ctrl->in(0) != nullptr && ctrl->in(0)->is_If() &&
-           !is_zero_trip_guard_if(ctrl->in(0)->as_If()) &&
-           (ctrl->in(0)->as_If()->proj_out_or_null(1-ctrl->as_Proj()->_con) == nullptr ||
-             (ctrl->in(0)->as_If()->proj_out(1-ctrl->as_Proj()->_con)->outcnt() == 1 &&
-              ctrl->in(0)->as_If()->proj_out(1-ctrl->as_Proj()->_con)->unique_out()->Opcode() == Op_Halt))) {
-      ctrl = ctrl->in(0)->in(0);
-    }
-
-    return ctrl;
-  }
-
-bool CountedLoopNode::is_zero_trip_guard_if(const IfNode* iff) {
-  if (iff->in(1) == nullptr || !iff->in(1)->is_Bool()) {
-    return false;
-  }
-  if (iff->in(1)->in(1) == nullptr || iff->in(1)->in(1)->Opcode() != Op_CmpI) {
-    return false;
-  }
-  if (iff->in(1)->in(1)->in(1) != nullptr && iff->in(1)->in(1)->in(1)->Opcode() == Op_OpaqueZeroTripGuard) {
-    return true;
-  }
-  if (iff->in(1)->in(1)->in(2) != nullptr && iff->in(1)->in(1)->in(2)->Opcode() == Op_OpaqueZeroTripGuard) {
-    return true;
-  }
-  return false;
-}
-
-Node* CountedLoopNode::skip_predicates() {
+Node* CountedLoopNode::skip_assertion_predicates_with_halt() {
   Node* ctrl = in(LoopNode::EntryControl);
+  if (ctrl == nullptr) {
+    // Dying loop.
+    return nullptr;
+  }
   if (is_main_loop()) {
     ctrl = skip_strip_mined()->in(LoopNode::EntryControl);
   }
   if (is_main_loop() || is_post_loop()) {
-    return skip_predicates_from_entry(ctrl);
+    AssertionPredicates assertion_predicates(ctrl);
+    return assertion_predicates.entry();
   }
   return ctrl;
 }
@@ -2847,10 +3871,11 @@ BaseCountedLoopNode* BaseCountedLoopNode::make(Node* entry, Node* backedge, Basi
   return new LongCountedLoopNode(entry, backedge);
 }
 
-void OuterStripMinedLoopNode::fix_sunk_stores(CountedLoopEndNode* inner_cle, LoopNode* inner_cl, PhaseIterGVN* igvn,
-                                              PhaseIdealLoop* iloop) {
-  Node* cle_out = inner_cle->proj_out(false);
-  Node* cle_tail = inner_cle->proj_out(true);
+void OuterStripMinedLoopNode::fix_sunk_stores_when_back_to_counted_loop(PhaseIterGVN* igvn,
+                                                                        PhaseIdealLoop* iloop) const {
+  CountedLoopNode* inner_cl = inner_counted_loop();
+  IfFalseNode* cle_out = inner_loop_exit();
+
   if (cle_out->outcnt() > 1) {
     // Look for chains of stores that were sunk
     // out of the inner loop and are in the outer loop
@@ -2901,7 +3926,7 @@ void OuterStripMinedLoopNode::fix_sunk_stores(CountedLoopEndNode* inner_cle, Loo
 #ifdef ASSERT
         for (DUIterator_Fast jmax, j = inner_cl->fast_outs(jmax); j < jmax; j++) {
           Node* uu = inner_cl->fast_out(j);
-          if (uu->is_Phi() && uu->bottom_type() == Type::MEMORY) {
+          if (uu->is_memory_phi()) {
             if (uu->adr_type() == igvn->C->get_adr_type(igvn->C->get_alias_index(u->adr_type()))) {
               assert(phi == uu, "what's that phi?");
             } else if (uu->adr_type() == TypePtr::BOTTOM) {
@@ -2965,11 +3990,90 @@ void OuterStripMinedLoopNode::fix_sunk_stores(CountedLoopEndNode* inner_cle, Loo
   }
 }
 
+// The outer strip mined loop is initially only partially constructed. In particular Phis are omitted.
+// See comment above: PhaseIdealLoop::create_outer_strip_mined_loop()
+// We're now in the process of finishing the construction of the outer loop. For each Phi in the inner loop, a Phi in
+// the outer loop was just now created. However, Sunk Stores cause an extra challenge:
+// 1) If all Stores in the inner loop were sunk for a particular memory slice, there's no Phi left for that memory slice
+//    in the inner loop anymore, and hence we did not yet add a Phi for the outer loop. So an extra Phi must now be
+//    added for each chain of sunk Stores for a particular memory slice.
+// 2) If some Stores were sunk and some left in the inner loop, a Phi was already created in the outer loop but
+//    its backedge input wasn't wired correctly to the last Store of the chain: the backedge input was set to the
+//    backedge of the inner loop Phi instead, but it needs to be the last Store of the chain in the outer loop. We now
+//    have to fix that too.
+void OuterStripMinedLoopNode::handle_sunk_stores_when_finishing_construction(PhaseIterGVN* igvn) {
+  IfFalseNode* cle_exit_proj = inner_loop_exit();
+
+  // Find Sunk stores: Sunk stores are pinned on the loop exit projection of the inner loop. Indeed, because Sunk Stores
+  // modify the memory state captured by the SafePoint in the outer strip mined loop, they must be above it. The
+  // SafePoint's control input is the loop exit projection. It's also the only control out of the inner loop above the
+  // SafePoint.
+#ifdef ASSERT
+  int stores_in_outer_loop_cnt = 0;
+  for (DUIterator_Fast imax, i = cle_exit_proj->fast_outs(imax); i < imax; i++) {
+    Node* u = cle_exit_proj->fast_out(i);
+    if (u->is_Store()) {
+      stores_in_outer_loop_cnt++;
+    }
+  }
+#endif
+
+  // Sunk stores are reachable from the memory state of the outer loop safepoint
+  SafePointNode* safepoint = outer_safepoint();
+  MergeMemNode* mm = safepoint->in(TypeFunc::Memory)->isa_MergeMem();
+  if (mm == nullptr) {
+    // There is no MergeMem, which should only happen if there was no memory node
+    // sunk out of the loop.
+    assert(stores_in_outer_loop_cnt == 0, "inconsistent");
+    return;
+  }
+  DEBUG_ONLY(int stores_in_outer_loop_cnt2 = 0);
+  for (MergeMemStream mms(mm); mms.next_non_empty();) {
+    Node* mem = mms.memory();
+    // Traverse up the chain of stores to find the first store pinned
+    // at the loop exit projection.
+    Node* last = mem;
+    Node* first = nullptr;
+    while (mem->is_Store() && mem->in(0) == cle_exit_proj) {
+      DEBUG_ONLY(stores_in_outer_loop_cnt2++);
+      first = mem;
+      mem = mem->in(MemNode::Memory);
+    }
+    if (first != nullptr) {
+      // Found a chain of Stores that were sunk
+      // Do we already have a memory Phi for that slice on the outer loop? If that is the case, that Phi was created
+      // by cloning an inner loop Phi. The inner loop Phi should have mem, the memory state of the first Store out of
+      // the inner loop, as input on the backedge. So does the outer loop Phi given it's a clone.
+      Node* phi = nullptr;
+      for (DUIterator_Fast imax, i = mem->fast_outs(imax); i < imax; i++) {
+        Node* u = mem->fast_out(i);
+        if (u->is_Phi() && u->in(0) == this && u->in(LoopBackControl) == mem) {
+          assert(phi == nullptr, "there should be only one");
+          phi = u;
+          PRODUCT_ONLY(break);
+        }
+      }
+      if (phi == nullptr) {
+        // No outer loop Phi? create one
+        phi = PhiNode::make(this, last);
+        phi->set_req(EntryControl, mem);
+        phi = igvn->transform(phi);
+        igvn->replace_input_of(first, MemNode::Memory, phi);
+      } else {
+        // Fix memory state along the backedge: it should be the last sunk Store of the chain
+        igvn->replace_input_of(phi, LoopBackControl, last);
+      }
+    }
+  }
+  assert(stores_in_outer_loop_cnt == stores_in_outer_loop_cnt2, "inconsistent");
+}
+
 void OuterStripMinedLoopNode::adjust_strip_mined_loop(PhaseIterGVN* igvn) {
+  verify_strip_mined(1);
   // Look for the outer & inner strip mined loop, reduce number of
   // iterations of the inner loop, set exit condition of outer loop,
   // construct required phi nodes for outer loop.
-  CountedLoopNode* inner_cl = unique_ctrl_out()->as_CountedLoop();
+  CountedLoopNode* inner_cl = inner_counted_loop();
   assert(inner_cl->is_strip_mined(), "inner loop should be strip mined");
   if (LoopStripMiningIter == 0) {
     remove_outer_loop_and_safepoint(igvn);
@@ -2987,7 +4091,7 @@ void OuterStripMinedLoopNode::adjust_strip_mined_loop(PhaseIterGVN* igvn) {
     inner_cl->clear_strip_mined();
     return;
   }
-  CountedLoopEndNode* inner_cle = inner_cl->loopexit();
+  CountedLoopEndNode* inner_cle = inner_counted_loop_end();
 
   int stride = inner_cl->stride_con();
   // For a min int stride, LoopStripMiningIter * stride overflows the int range for all values of LoopStripMiningIter
@@ -3068,8 +4172,9 @@ void OuterStripMinedLoopNode::adjust_strip_mined_loop(PhaseIterGVN* igvn) {
   }
 
   Node* iv_phi = nullptr;
-  // Make a clone of each phi in the inner loop
-  // for the outer loop
+  // Make a clone of each phi in the inner loop for the outer loop
+  // When Stores were Sunk, after this step, a Phi may still be missing or its backedge incorrectly wired. See
+  // handle_sunk_stores_when_finishing_construction()
   for (uint i = 0; i < inner_cl->outcnt(); i++) {
     Node* u = inner_cl->raw_out(i);
     if (u->is_Phi()) {
@@ -3087,6 +4192,8 @@ void OuterStripMinedLoopNode::adjust_strip_mined_loop(PhaseIterGVN* igvn) {
       }
     }
   }
+
+  handle_sunk_stores_when_finishing_construction(igvn);
 
   if (iv_phi != nullptr) {
     // Now adjust the inner loop's exit condition
@@ -3143,12 +4250,12 @@ void OuterStripMinedLoopNode::transform_to_counted_loop(PhaseIterGVN* igvn, Phas
   CountedLoopEndNode* inner_cle = inner_cl->loopexit();
   Node* safepoint = outer_safepoint();
 
-  fix_sunk_stores(inner_cle, inner_cl, igvn, iloop);
+  fix_sunk_stores_when_back_to_counted_loop(igvn, iloop);
 
   // make counted loop exit test always fail
   ConINode* zero = igvn->intcon(0);
   if (iloop != nullptr) {
-    iloop->set_ctrl(zero, igvn->C->root());
+    iloop->set_root_as_ctrl(zero);
   }
   igvn->replace_input_of(cle, 1, zero);
   // replace outer loop end with CountedLoopEndNode with formers' CLE's exit test
@@ -3186,10 +4293,10 @@ void OuterStripMinedLoopNode::transform_to_counted_loop(PhaseIterGVN* igvn, Phas
         if (iloop->get_loop(iloop->get_ctrl(in)) != outer_loop_ilt) {
           continue;
         }
-        assert(!loop->_body.contains(in), "");
-        loop->_body.push(in);
         wq.push(in);
       }
+      assert(!loop->_body.contains(n), "Shouldn't append node to body twice");
+      loop->_body.push(n);
     }
     iloop->set_loop(safepoint, loop);
     loop->_body.push(safepoint);
@@ -3288,6 +4395,7 @@ const TypeInt* PhaseIdealLoop::filtered_type( Node *n, Node* n_ctrl) {
     Node* region = phi->in(0);
     assert(n_ctrl == nullptr || n_ctrl == region, "ctrl parameter must be region");
     if (region && region != C->top()) {
+      // Compute the union over the types of the paths/inputs.
       for (uint i = 1; i < phi->req(); i++) {
         Node* val   = phi->in(i);
         Node* use_c = region->in(i);
@@ -3298,10 +4406,17 @@ const TypeInt* PhaseIdealLoop::filtered_type( Node *n, Node* n_ctrl) {
           } else {
             filtered_t = filtered_t->meet(val_t)->is_int();
           }
+        } else {
+          // We found no constriant, so we have to assume that this path
+          // is unconstrained, i.e. it could have the whole int range.
+          filtered_t = TypeInt::INT;
         }
       }
     }
   }
+
+  // The filtered type may be worse than what we already know
+  // about n, so take the intersection.
   const TypeInt* n_t = _igvn.type(n)->is_int();
   if (filtered_t != nullptr) {
     n_t = n_t->join(filtered_t)->is_int();
@@ -3312,6 +4427,8 @@ const TypeInt* PhaseIdealLoop::filtered_type( Node *n, Node* n_ctrl) {
 
 //------------------------------filtered_type_from_dominators--------------------------------
 // Return a possibly more restrictive type for val based on condition control flow of dominators
+// Note: we can also return "nullptr", which means "no constraint", and should be interpreted
+//       as if we returned TypeInt::INT.
 const TypeInt* PhaseIdealLoop::filtered_type_from_dominators( Node* val, Node *use_ctrl) {
   if (val->is_Con()) {
      return val->bottom_type()->is_int();
@@ -3763,13 +4880,13 @@ bool IdealLoopTree::beautify_loops( PhaseIdealLoop *phase ) {
 }
 
 //------------------------------allpaths_check_safepts----------------------------
-// Allpaths backwards scan from loop tail, terminating each path at first safepoint
-// encountered.  Helper for check_safepts.
+// Allpaths backwards scan. Starting at the head, traversing all backedges, and the body. Terminating each path at first
+// safepoint encountered.  Helper for check_safepts.
 void IdealLoopTree::allpaths_check_safepts(VectorSet &visited, Node_List &stack) {
   assert(stack.size() == 0, "empty stack");
-  stack.push(_tail);
+  stack.push(_head);
   visited.clear();
-  visited.set(_tail->_idx);
+  visited.set(_head->_idx);
   while (stack.size() > 0) {
     Node* n = stack.pop();
     if (n->is_Call() && n->as_Call()->guaranteed_safepoint()) {
@@ -3777,12 +4894,13 @@ void IdealLoopTree::allpaths_check_safepts(VectorSet &visited, Node_List &stack)
     } else if (n->Opcode() == Op_SafePoint) {
       if (_phase->get_loop(n) != this) {
         if (_required_safept == nullptr) _required_safept = new Node_List();
-        _required_safept->push(n);  // save the one closest to the tail
+        // save the first we run into on that path: closest to the tail if the head has a single backedge
+        _required_safept->push(n);
       }
       // Terminate this path
     } else {
       uint start = n->is_Region() ? 1 : 0;
-      uint end   = n->is_Region() && !n->is_Loop() ? n->req() : start + 1;
+      uint end   = n->is_Region() && (!n->is_Loop() || n == _head) ? n->req() : start + 1;
       for (uint i = start; i < end; i++) {
         Node* in = n->in(i);
         assert(in->is_CFG(), "must be");
@@ -3854,53 +4972,55 @@ void IdealLoopTree::check_safepts(VectorSet &visited, Node_List &stack) {
   if (_child) _child->check_safepts(visited, stack);
   if (_next)  _next ->check_safepts(visited, stack);
 
-  if (!_head->is_CountedLoop() && !_has_sfpt && _parent != nullptr && !_irreducible) {
+  if (!_head->is_CountedLoop() && !_has_sfpt && _parent != nullptr) {
     bool  has_call         = false;    // call on dom-path
     bool  has_local_ncsfpt = false;    // ncsfpt on dom-path at this loop depth
     Node* nonlocal_ncsfpt  = nullptr;  // ncsfpt on dom-path at a deeper depth
-    // Scan the dom-path nodes from tail to head
-    for (Node* n = tail(); n != _head; n = _phase->idom(n)) {
-      if (n->is_Call() && n->as_Call()->guaranteed_safepoint()) {
-        has_call = true;
-        _has_sfpt = 1;          // Then no need for a safept!
-        break;
-      } else if (n->Opcode() == Op_SafePoint) {
-        if (_phase->get_loop(n) == this) {
-          has_local_ncsfpt = true;
+    if (!_irreducible) {
+      // Scan the dom-path nodes from tail to head
+      for (Node* n = tail(); n != _head; n = _phase->idom(n)) {
+        if (n->is_Call() && n->as_Call()->guaranteed_safepoint()) {
+          has_call = true;
+          _has_sfpt = 1;          // Then no need for a safept!
           break;
-        }
-        if (nonlocal_ncsfpt == nullptr) {
-          nonlocal_ncsfpt = n; // save the one closest to the tail
-        }
-      } else {
-        IdealLoopTree* nlpt = _phase->get_loop(n);
-        if (this != nlpt) {
-          // If at an inner loop tail, see if the inner loop has already
-          // recorded seeing a call on the dom-path (and stop.)  If not,
-          // jump to the head of the inner loop.
-          assert(is_member(nlpt), "nested loop");
-          Node* tail = nlpt->_tail;
-          if (tail->in(0)->is_If()) tail = tail->in(0);
-          if (n == tail) {
-            // If inner loop has call on dom-path, so does outer loop
-            if (nlpt->_has_sfpt) {
-              has_call = true;
-              _has_sfpt = 1;
-              break;
-            }
-            // Skip to head of inner loop
-            assert(_phase->is_dominator(_head, nlpt->_head), "inner head dominated by outer head");
-            n = nlpt->_head;
-            if (_head == n) {
-              // this and nlpt (inner loop) have the same loop head. This should not happen because
-              // during beautify_loops we call merge_many_backedges. However, infinite loops may not
-              // have been attached to the loop-tree during build_loop_tree before beautify_loops,
-              // but then attached in the build_loop_tree afterwards, and so still have unmerged
-              // backedges. Check if we are indeed in an infinite subgraph, and terminate the scan,
-              // since we have reached the loop head of this.
-              assert(_head->as_Region()->is_in_infinite_subgraph(),
-                     "only expect unmerged backedges in infinite loops");
-              break;
+        } else if (n->Opcode() == Op_SafePoint) {
+          if (_phase->get_loop(n) == this) {
+            has_local_ncsfpt = true;
+            break;
+          }
+          if (nonlocal_ncsfpt == nullptr) {
+            nonlocal_ncsfpt = n; // save the one closest to the tail
+          }
+        } else {
+          IdealLoopTree* nlpt = _phase->get_loop(n);
+          if (this != nlpt) {
+            // If at an inner loop tail, see if the inner loop has already
+            // recorded seeing a call on the dom-path (and stop.)  If not,
+            // jump to the head of the inner loop.
+            assert(is_member(nlpt), "nested loop");
+            Node* tail = nlpt->_tail;
+            if (tail->in(0)->is_If()) tail = tail->in(0);
+            if (n == tail) {
+              // If inner loop has call on dom-path, so does outer loop
+              if (nlpt->_has_sfpt) {
+                has_call = true;
+                _has_sfpt = 1;
+                break;
+              }
+              // Skip to head of inner loop
+              assert(_phase->is_dominator(_head, nlpt->_head), "inner head dominated by outer head");
+              n = nlpt->_head;
+              if (_head == n) {
+                // this and nlpt (inner loop) have the same loop head. This should not happen because
+                // during beautify_loops we call merge_many_backedges. However, infinite loops may not
+                // have been attached to the loop-tree during build_loop_tree before beautify_loops,
+                // but then attached in the build_loop_tree afterwards, and so still have unmerged
+                // backedges. Check if we are indeed in an infinite subgraph, and terminate the scan,
+                // since we have reached the loop head of this.
+                assert(_head->as_Region()->is_in_infinite_subgraph(),
+                       "only expect unmerged backedges in infinite loops");
+                break;
+              }
             }
           }
         }
@@ -3941,6 +5061,41 @@ bool PhaseIdealLoop::is_deleteable_safept(Node* sfpt) {
 
 //---------------------------replace_parallel_iv-------------------------------
 // Replace parallel induction variable (parallel to trip counter)
+// This optimization looks for patterns similar to:
+//
+//    int a = init2;
+//    for (int iv = init; iv < limit; iv += stride_con) {
+//      a += stride_con2;
+//    }
+//
+// and transforms it to:
+//
+//    int iv2 = init2
+//    int iv = init
+//    loop:
+//      if (iv >= limit) goto exit
+//      iv += stride_con
+//      iv2 = init2 + (iv - init) * (stride_con2 / stride_con)
+//      goto loop
+//    exit:
+//    ...
+//
+// Such transformation introduces more optimization opportunities. In this
+// particular example, the loop can be eliminated entirely given that
+// `stride_con2 / stride_con` is exact  (i.e., no remainder). Checks are in
+// place to only perform this optimization if such a division is exact. This
+// example will be transformed into its semantic equivalence:
+//
+//     int iv2 = (iv * stride_con2 / stride_con) + (init2 - (init * stride_con2 / stride_con))
+//
+// which corresponds to the structure of transformed subgraph.
+//
+// However, if there is a mismatch between types of the loop and the parallel
+// induction variable (e.g., a long-typed IV in an int-typed loop), type
+// conversions are required:
+//
+//     long iv2 = ((long) iv * stride_con2 / stride_con) + (init2 - ((long) init * stride_con2 / stride_con))
+//
 void PhaseIdealLoop::replace_parallel_iv(IdealLoopTree *loop) {
   assert(loop->_head->is_CountedLoop(), "");
   CountedLoopNode *cl = loop->_head->as_CountedLoop();
@@ -3953,7 +5108,7 @@ void PhaseIdealLoop::replace_parallel_iv(IdealLoopTree *loop) {
   }
   Node *init = cl->init_trip();
   Node *phi  = cl->phi();
-  int stride_con = cl->stride_con();
+  jlong stride_con = cl->stride_con();
 
   // Visit all children, looking for Phis
   for (DUIterator i = cl->outs(); cl->has_out(i); i++) {
@@ -3970,7 +5125,7 @@ void PhaseIdealLoop::replace_parallel_iv(IdealLoopTree *loop) {
         incr2->req() != 3 ||
         incr2->in(1)->uncast() != phi2 ||
         incr2 == incr ||
-        incr2->Opcode() != Op_AddI ||
+        (incr2->Opcode() != Op_AddI && incr2->Opcode() != Op_AddL) ||
         !incr2->in(2)->is_Con()) {
       continue;
     }
@@ -3986,11 +5141,15 @@ void PhaseIdealLoop::replace_parallel_iv(IdealLoopTree *loop) {
     // the trip-counter, so we need to convert all these to trip-counter
     // expressions.
     Node* init2 = phi2->in(LoopNode::EntryControl);
-    int stride_con2 = incr2->in(2)->get_int();
+
+    // Determine the basic type of the stride constant (and the iv being incremented).
+    BasicType stride_con2_bt = incr2->Opcode() == Op_AddI ? T_INT : T_LONG;
+    jlong stride_con2 = incr2->in(2)->get_integer_as_long(stride_con2_bt);
 
     // The ratio of the two strides cannot be represented as an int
-    // if stride_con2 is min_int and stride_con is -1.
-    if (stride_con2 == min_jint && stride_con == -1) {
+    // if stride_con2 is min_jint (or min_jlong, respectively) and
+    // stride_con is -1.
+    if (stride_con2 == min_signed_integer(stride_con2_bt) && stride_con == -1) {
       continue;
     }
 
@@ -4001,42 +5160,64 @@ void PhaseIdealLoop::replace_parallel_iv(IdealLoopTree *loop) {
     // Instead we require 'stride_con2' to be a multiple of 'stride_con',
     // where +/-1 is the common case, but other integer multiples are
     // also easy to handle.
-    int ratio_con = stride_con2/stride_con;
+    jlong ratio_con = stride_con2 / stride_con;
 
-    if ((ratio_con * stride_con) == stride_con2) { // Check for exact
-#ifndef PRODUCT
-      if (TraceLoopOpts) {
-        tty->print("Parallel IV: %d ", phi2->_idx);
-        loop->dump_head();
-      }
-#endif
-      // Convert to using the trip counter.  The parallel induction
-      // variable differs from the trip counter by a loop-invariant
-      // amount, the difference between their respective initial values.
-      // It is scaled by the 'ratio_con'.
-      Node* ratio = _igvn.intcon(ratio_con);
-      set_ctrl(ratio, C->root());
-      Node* ratio_init = new MulINode(init, ratio);
-      _igvn.register_new_node_with_optimizer(ratio_init, init);
-      set_early_ctrl(ratio_init, false);
-      Node* diff = new SubINode(init2, ratio_init);
-      _igvn.register_new_node_with_optimizer(diff, init2);
-      set_early_ctrl(diff, false);
-      Node* ratio_idx = new MulINode(phi, ratio);
-      _igvn.register_new_node_with_optimizer(ratio_idx, phi);
-      set_ctrl(ratio_idx, cl);
-      Node* add = new AddINode(ratio_idx, diff);
-      _igvn.register_new_node_with_optimizer(add);
-      set_ctrl(add, cl);
-      _igvn.replace_node( phi2, add );
-      // Sometimes an induction variable is unused
-      if (add->outcnt() == 0) {
-        _igvn.remove_dead_node(add);
-      }
-      --i; // deleted this phi; rescan starting with next position
-      continue;
+    if ((ratio_con * stride_con) != stride_con2) { // Check for exact (no remainder)
+        continue;
     }
+
+#ifndef PRODUCT
+    if (TraceLoopOpts) {
+      tty->print("Parallel IV: %d ", phi2->_idx);
+      loop->dump_head();
+    }
+#endif
+
+    // Convert to using the trip counter.  The parallel induction
+    // variable differs from the trip counter by a loop-invariant
+    // amount, the difference between their respective initial values.
+    // It is scaled by the 'ratio_con'.
+    Node* ratio = integercon(ratio_con, stride_con2_bt);
+
+    Node* init_converted = insert_convert_node_if_needed(stride_con2_bt, init);
+    Node* phi_converted = insert_convert_node_if_needed(stride_con2_bt, phi);
+
+    Node* ratio_init = MulNode::make(init_converted, ratio, stride_con2_bt);
+    _igvn.register_new_node_with_optimizer(ratio_init, init_converted);
+    set_early_ctrl(ratio_init, false);
+
+    Node* diff = SubNode::make(init2, ratio_init, stride_con2_bt);
+    _igvn.register_new_node_with_optimizer(diff, init2);
+    set_early_ctrl(diff, false);
+
+    Node* ratio_idx = MulNode::make(phi_converted, ratio, stride_con2_bt);
+    _igvn.register_new_node_with_optimizer(ratio_idx, phi_converted);
+    set_ctrl(ratio_idx, cl);
+
+    Node* add = AddNode::make(ratio_idx, diff, stride_con2_bt);
+    _igvn.register_new_node_with_optimizer(add);
+    set_ctrl(add, cl);
+
+    _igvn.replace_node( phi2, add );
+    // Sometimes an induction variable is unused
+    if (add->outcnt() == 0) {
+      _igvn.remove_dead_node(add);
+    }
+    --i; // deleted this phi; rescan starting with next position
   }
+}
+
+Node* PhaseIdealLoop::insert_convert_node_if_needed(BasicType target, Node* input) {
+  BasicType source = _igvn.type(input)->basic_type();
+  if (source == target) {
+    return input;
+  }
+
+  Node* converted = ConvertNode::create_convert(source, target, input);
+  _igvn.register_new_node_with_optimizer(converted, input);
+  set_early_ctrl(converted, false);
+
+  return converted;
 }
 
 void IdealLoopTree::remove_safepoints(PhaseIdealLoop* phase, bool keep_one) {
@@ -4207,15 +5388,17 @@ void IdealLoopTree::dump_head() {
   if (_irreducible) tty->print(" IRREDUCIBLE");
   Node* entry = _head->is_Loop() ? _head->as_Loop()->skip_strip_mined(-1)->in(LoopNode::EntryControl)
                                  : _head->in(LoopNode::EntryControl);
-  ParsePredicates parse_predicates(entry);
-  if (parse_predicates.loop_limit_check_predicate_proj() != nullptr) {
+  const Predicates predicates(entry);
+  if (predicates.loop_limit_check_predicate_block()->is_non_empty()) {
     tty->print(" limit_check");
   }
-  if (UseProfiledLoopPredicate && parse_predicates.profiled_loop_predicate_proj() != nullptr) {
-    tty->print(" profile_predicated");
-  }
-  if (UseLoopPredicate && parse_predicates.loop_predicate_proj() != nullptr) {
-    tty->print(" predicated");
+  if (UseLoopPredicate) {
+    if (UseProfiledLoopPredicate && predicates.profiled_loop_predicate_block()->is_non_empty()) {
+      tty->print(" profile_predicated");
+    }
+    if (predicates.loop_predicate_block()->is_non_empty()) {
+      tty->print(" predicated");
+    }
   }
   if (_head->is_CountedLoop()) {
     CountedLoopNode *cl = _head->as_CountedLoop();
@@ -4242,7 +5425,9 @@ void IdealLoopTree::dump_head() {
     if (cl->is_post_loop()) tty->print(" post");
     if (cl->is_vectorized_loop()) tty->print(" vector");
     if (range_checks_present()) tty->print(" rc ");
-    if (cl->is_multiversioned()) tty->print(" multi ");
+    if (cl->is_multiversion_fast_loop())         { tty->print(" multiversion_fast"); }
+    if (cl->is_multiversion_slow_loop())         { tty->print(" multiversion_slow"); }
+    if (cl->is_multiversion_delayed_slow_loop()) { tty->print(" multiversion_delayed_slow"); }
   }
   if (_has_call) tty->print(" has_call");
   if (_has_sfpt) tty->print(" has_sfpt");
@@ -4308,77 +5493,15 @@ void PhaseIdealLoop::log_loop_tree() {
   }
 }
 
-//---------------------collect_potentially_useful_predicates-----------------------
-// Helper function to collect potentially useful predicates to prevent them from
-// being eliminated by PhaseIdealLoop::eliminate_useless_predicates
-void PhaseIdealLoop::collect_potentially_useful_predicates(IdealLoopTree* loop, Unique_Node_List &useful_predicates) {
-  if (loop->_child) { // child
-    collect_potentially_useful_predicates(loop->_child, useful_predicates);
-  }
-
-  // self (only loops that we can apply loop predication may use their predicates)
-  if (loop->_head->is_Loop() &&
-      !loop->_irreducible    &&
-      !loop->tail()->is_top()) {
-    LoopNode* lpn = loop->_head->as_Loop();
-    Node* entry = lpn->in(LoopNode::EntryControl);
-    ParsePredicates parse_predicates(entry);
-    ProjNode* predicate_proj = parse_predicates.loop_limit_check_predicate_proj();
-    if (predicate_proj != nullptr) { // right pattern that can be used by loop predication
-      assert(predicate_proj->in(0)->in(1)->in(1)->Opcode() == Op_Opaque1, "must be");
-      useful_predicates.push(predicate_proj->in(0)->in(1)->in(1)); // good one
-    }
-    if (UseProfiledLoopPredicate) {
-      predicate_proj = parse_predicates.profiled_loop_predicate_proj();
-      if (predicate_proj != nullptr) { // right pattern that can be used by loop predication
-        useful_predicates.push(predicate_proj->in(0)->in(1)->in(1)); // good one
-        get_assertion_predicates(predicate_proj, useful_predicates, true);
-      }
-    }
-
-    if (UseLoopPredicate) {
-      predicate_proj = parse_predicates.loop_predicate_proj();
-      if (predicate_proj != nullptr) { // right pattern that can be used by loop predication
-        useful_predicates.push(predicate_proj->in(0)->in(1)->in(1)); // good one
-        get_assertion_predicates(predicate_proj, useful_predicates, true);
-      }
-    }
-  }
-
-  if (loop->_next) { // sibling
-    collect_potentially_useful_predicates(loop->_next, useful_predicates);
-  }
-}
-
-//------------------------eliminate_useless_predicates-----------------------------
-// Eliminate all inserted predicates if they could not be used by loop predication.
-// Note: it will also eliminates loop limits check predicate since it also uses
-// Opaque1 node (see Parse::add_predicate()).
-void PhaseIdealLoop::eliminate_useless_predicates() {
+// Eliminate all Parse and Template Assertion Predicates that are not associated with a loop anymore. The eliminated
+// predicates will be removed during the next round of IGVN.
+void PhaseIdealLoop::eliminate_useless_predicates() const {
   if (C->parse_predicate_count() == 0 && C->template_assertion_predicate_count() == 0) {
-    return; // no predicate left
+    return; // No predicates left.
   }
 
-  Unique_Node_List useful_predicates; // to store useful predicates
-  if (C->has_loops()) {
-    collect_potentially_useful_predicates(_ltree_root->_child, useful_predicates);
-  }
-
-  for (int i = C->parse_predicate_count(); i > 0; i--) {
-     Node* n = C->parse_predicate_opaque1_node(i - 1);
-     assert(n->Opcode() == Op_Opaque1, "must be");
-     if (!useful_predicates.member(n)) { // not in the useful list
-       _igvn.replace_node(n, n->in(1));
-     }
-  }
-
-  for (int i = C->template_assertion_predicate_count(); i > 0; i--) {
-    Node* n = C->template_assertion_predicate_opaq_node(i - 1);
-    assert(n->Opcode() == Op_Opaque4, "must be");
-    if (!useful_predicates.member(n)) { // not in the useful list
-      _igvn.replace_node(n, n->in(2));
-    }
-  }
+  EliminateUselessPredicates eliminate_useless_predicates(_igvn, _ltree_root);
+  eliminate_useless_predicates.eliminate();
 }
 
 // If a post or main loop is removed due to an assert predicate, the opaque that guards the loop is not needed anymore
@@ -4416,6 +5539,52 @@ void PhaseIdealLoop::eliminate_useless_zero_trip_guard() {
       }
     } else {
       assert(guarded_loop != nullptr, "");
+    }
+  }
+}
+
+void PhaseIdealLoop::eliminate_useless_multiversion_if() {
+  if (_multiversion_opaque_nodes.size() == 0) {
+    return;
+  }
+
+  ResourceMark rm;
+  Unique_Node_List useful_multiversioning_opaque_nodes;
+
+  // The OpaqueMultiversioning is only used from the fast main loop in AutoVectorization, to add
+  // speculative runtime-checks to the multiversion_if. Thus, a OpaqueMultiversioning is only
+  // useful if it can be found from a fast main loop. If it can not be found from a fast main loop,
+  // then we cannot ever use that multiversion_if to add more speculative runtime-checks, and hence
+  // it is useless. If it is still in delayed mode, i.e. has not yet had any runtime-checks added,
+  // then we can let it constant fold towards the fast loop.
+  for (LoopTreeIterator iter(_ltree_root); !iter.done(); iter.next()) {
+    IdealLoopTree* lpt = iter.current();
+    if (lpt->_child == nullptr && lpt->is_counted()) {
+      CountedLoopNode* head = lpt->_head->as_CountedLoop();
+      if (head->is_main_loop() && head->is_multiversion_fast_loop()) {
+        // There are fast_loop pre/main/post loops, but the finding traversal starts at the main
+        // loop, and traverses via the fast pre loop to the multiversion_if.
+        IfNode* multiversion_if = head->find_multiversion_if_from_multiversion_fast_main_loop();
+        if (multiversion_if != nullptr) {
+            useful_multiversioning_opaque_nodes.push(multiversion_if->in(1)->as_OpaqueMultiversioning());
+        } else {
+          // We could not find the multiversion_if, and would never find it again. Remove the
+          // multiversion marking for consistency.
+          head->set_no_multiversion();
+        }
+      }
+    }
+  }
+
+  for (uint i = 0; i < _multiversion_opaque_nodes.size(); i++) {
+    OpaqueMultiversioningNode* opaque = _multiversion_opaque_nodes.at(i)->as_OpaqueMultiversioning();
+    if (!useful_multiversioning_opaque_nodes.member(opaque)) {
+      if (opaque->is_delayed_slow_loop()) {
+        // We cannot hack the node directly, otherwise the slow_loop will complain that it cannot
+        // find the multiversioning opaque node. Instead, we mark the opaque node as useless, and
+        // it can be constant folded during IGVN.
+        opaque->mark_useless(_igvn);
+      }
     }
   }
 }
@@ -4689,6 +5858,7 @@ void PhaseIdealLoop::build_and_optimize() {
   }
 
   eliminate_useless_zero_trip_guard();
+  eliminate_useless_multiversion_if();
 
   if (stop_early) {
     assert(do_expensive_nodes, "why are we here?");
@@ -4785,7 +5955,10 @@ void PhaseIdealLoop::build_and_optimize() {
   // that require basic-block info (like cloning through Phi's)
   if (!C->major_progress() && SplitIfBlocks && do_split_ifs) {
     visited.clear();
-    split_if_with_blocks( visited, nstack);
+    split_if_with_blocks(visited, nstack);
+    if (C->failing()) {
+      return;
+    }
     DEBUG_ONLY( if (VerifyLoopOptimizations) { verify(); } );
   }
 
@@ -4794,7 +5967,7 @@ void PhaseIdealLoop::build_and_optimize() {
   }
 
   // Perform loop predication before iteration splitting
-  if (C->has_loops() && !C->major_progress() && (C->parse_predicate_count() > 0)) {
+  if (UseLoopPredicate && C->has_loops() && !C->major_progress() && (C->parse_predicate_count() > 0)) {
     _ltree_root->_child->loop_predication(this);
   }
 
@@ -4843,62 +6016,30 @@ void PhaseIdealLoop::build_and_optimize() {
     C->set_major_progress();
   }
 
-  // Keep loop predicates and perform optimizations with them
-  // until no more loop optimizations could be done.
-  // After that switch predicates off and do more loop optimizations.
-  if (!C->major_progress() && (C->parse_predicate_count() > 0)) {
-     C->cleanup_parse_predicates(_igvn);
-     if (TraceLoopOpts) {
-       tty->print_cr("PredicatesOff");
-     }
-     C->set_major_progress();
-  }
+  // Auto-vectorize main-loop
+  if (C->do_superword() && C->has_loops() && !C->major_progress()) {
+    Compile::TracePhase tp(_t_autoVectorize);
 
-  // Convert scalar to superword operations at the end of all loop opts.
-  if (UseSuperWord && C->has_loops() && !C->major_progress()) {
-    // SuperWord transform
-    SuperWord sw(this);
+    // Shared data structures for all AutoVectorizations, to reduce allocations
+    // of large arrays.
+    VSharedData vshared;
     for (LoopTreeIterator iter(_ltree_root); !iter.done(); iter.next()) {
       IdealLoopTree* lpt = iter.current();
-      if (lpt->is_counted()) {
-        CountedLoopNode *cl = lpt->_head->as_CountedLoop();
+      AutoVectorizeStatus status = auto_vectorize(lpt, vshared);
 
-        if (cl->is_rce_post_loop() && !cl->is_vectorized_loop()) {
-          assert(PostLoopMultiversioning, "multiversioning must be enabled");
-          // Check that the rce'd post loop is encountered first, multiversion after all
-          // major main loop optimization are concluded
-          if (!C->major_progress()) {
-            IdealLoopTree *lpt_next = lpt->_next;
-            if (lpt_next && lpt_next->is_counted()) {
-              CountedLoopNode *cl = lpt_next->_head->as_CountedLoop();
-              if (cl->is_post_loop() && lpt_next->range_checks_present()) {
-                if (!cl->is_multiversioned()) {
-                  if (multi_version_post_loops(lpt, lpt_next) == false) {
-                    // Cause the rce loop to be optimized away if we fail
-                    cl->mark_is_multiversioned();
-                    cl->set_slp_max_unroll(0);
-                    poison_rce_post_loop(lpt);
-                  }
-                }
-              }
-            }
-            sw.transform_loop(lpt, true);
-          }
-        } else if (cl->is_main_loop()) {
-          if (!sw.transform_loop(lpt, true)) {
-            // Instigate more unrolling for optimization when vectorization fails.
-            if (cl->has_passed_slp()) {
-              C->set_major_progress();
-              cl->set_notpassed_slp();
-              cl->mark_do_unroll_only();
-            }
-          }
+      if (status == AutoVectorizeStatus::TriedAndFailed) {
+        // We tried vectorization, but failed. From now on only unroll the loop.
+        CountedLoopNode* cl = lpt->_head->as_CountedLoop();
+        if (cl->has_passed_slp()) {
+          C->set_major_progress();
+          cl->set_notpassed_slp();
+          cl->mark_do_unroll_only();
         }
       }
     }
   }
 
-  // Move UnorderedReduction out of counted loop. Can be introduced by SuperWord.
+  // Move UnorderedReduction out of counted loop. Can be introduced by AutoVectorization.
   if (C->has_loops() && !C->major_progress()) {
     for (LoopTreeIterator iter(_ltree_root); !iter.done(); iter.next()) {
       IdealLoopTree* lpt = iter.current();
@@ -4906,6 +6047,18 @@ void PhaseIdealLoop::build_and_optimize() {
         move_unordered_reduction_out_of_loop(lpt);
       }
     }
+  }
+
+  // Keep loop predicates and perform optimizations with them
+  // until no more loop optimizations could be done.
+  // After that switch predicates off and do more loop optimizations.
+  if (!C->major_progress() && (C->parse_predicate_count() > 0)) {
+    C->mark_parse_predicate_nodes_useless(_igvn);
+    assert(C->parse_predicate_count() == 0, "should be zero now");
+    if (TraceLoopOpts) {
+      tty->print_cr("PredicatesOff");
+    }
+    C->set_major_progress();
   }
 }
 
@@ -4929,7 +6082,9 @@ void PhaseIdealLoop::verify() const {
   bool success = true;
 
   PhaseIdealLoop phase_verify(_igvn, this);
-  if (C->failing()) return;
+  if (C->failing_internal()) {
+    return;
+  }
 
   // Verify ctrl and idom of every node.
   success &= verify_idom_and_nodes(C->root(), &phase_verify);
@@ -5083,7 +6238,7 @@ bool PhaseIdealLoop::verify_loop_ctrl(Node* n, const PhaseIdealLoop* phase_verif
   }
 }
 
-int compare_tree(IdealLoopTree* const& a, IdealLoopTree* const& b) {
+static int compare_tree(IdealLoopTree* const& a, IdealLoopTree* const& b) {
   assert(a != nullptr && b != nullptr, "must be");
   return a->_head->_idx - b->_head->_idx;
 }
@@ -5241,6 +6396,7 @@ bool IdealLoopTree::verify_tree(IdealLoopTree* loop_verify) const {
 
 //------------------------------set_idom---------------------------------------
 void PhaseIdealLoop::set_idom(Node* d, Node* n, uint dom_depth) {
+  _nesting.check(); // Check if a potential reallocation in the resource arena is safe
   uint idx = d->_idx;
   if (idx >= _idom_size) {
     uint newsize = next_power_of_2(idx);
@@ -5543,14 +6699,23 @@ int PhaseIdealLoop::build_loop_tree_impl(Node* n, int pre_order) {
       // l is irreducible: we just found a second entry m.
       _has_irreducible_loops = true;
       RegionNode* secondary_entry = m->as_Region();
-      DEBUG_ONLY(secondary_entry->verify_can_be_irreducible_entry();)
+
+      if (!secondary_entry->can_be_irreducible_entry()) {
+        assert(!VerifyNoNewIrreducibleLoops, "A new irreducible loop was created after parsing.");
+        C->record_method_not_compilable("A new irreducible loop was created after parsing.");
+        return pre_order;
+      }
 
       // Walk up the loop-tree, mark all loops that are already post-visited as irreducible
       // Since m is a secondary entry to them all.
       while( is_postvisited(l->_head) ) {
         l->_irreducible = 1; // = true
         RegionNode* head = l->_head->as_Region();
-        DEBUG_ONLY(head->verify_can_be_irreducible_entry();)
+        if (!head->can_be_irreducible_entry()) {
+          assert(!VerifyNoNewIrreducibleLoops, "A new irreducible loop was created after parsing.");
+          C->record_method_not_compilable("A new irreducible loop was created after parsing.");
+          return pre_order;
+        }
         l = l->_parent;
         // Check for bad CFG here to prevent crash, and bailout of compile
         if (l == nullptr) {
@@ -5609,11 +6774,12 @@ int PhaseIdealLoop::build_loop_tree_impl(Node* n, int pre_order) {
         if( !n->is_CallStaticJava() || !n->as_CallStaticJava()->_name ) {
           Node *iff = n->in(0)->in(0);
           // No any calls for vectorized loops.
-          if( UseSuperWord || !iff->is_If() ||
-              (n->in(0)->Opcode() == Op_IfFalse &&
-               (1.0 - iff->as_If()->_prob) >= 0.01) ||
-              (iff->as_If()->_prob >= 0.01) )
+          if (C->do_superword() ||
+              !iff->is_If() ||
+              (n->in(0)->Opcode() == Op_IfFalse && (1.0 - iff->as_If()->_prob) >= 0.01) ||
+              iff->as_If()->_prob >= 0.01) {
             innermost->_has_call = 1;
+          }
         }
       } else if( n->is_Allocate() && n->as_Allocate()->_is_scalar_replaceable ) {
         // Disable loop optimizations if the loop has a scalar replaceable
@@ -5928,7 +7094,7 @@ Node* CountedLoopNode::is_canonical_loop_entry() {
   if (!is_main_loop() && !is_post_loop()) {
     return nullptr;
   }
-  Node* ctrl = skip_predicates();
+  Node* ctrl = skip_assertion_predicates_with_halt();
 
   if (ctrl == nullptr || (!ctrl->is_IfTrue() && !ctrl->is_IfFalse())) {
     return nullptr;
@@ -5963,6 +7129,45 @@ Node* CountedLoopNode::is_canonical_loop_entry() {
   assert(found_opaque == res, "wrong pattern");
 #endif
   return res ? cmpzm->in(input) : nullptr;
+}
+
+// Find pre loop end from main loop. Returns nullptr if none.
+CountedLoopEndNode* CountedLoopNode::find_pre_loop_end() {
+  assert(is_main_loop(), "Can only find pre-loop from main-loop");
+  // The loop cannot be optimized if the graph shape at the loop entry is
+  // inappropriate.
+  if (is_canonical_loop_entry() == nullptr) {
+    return nullptr;
+  }
+
+  Node* p_f = skip_assertion_predicates_with_halt()->in(0)->in(0);
+  if (!p_f->is_IfFalse() || !p_f->in(0)->is_CountedLoopEnd()) {
+    return nullptr;
+  }
+  CountedLoopEndNode* pre_end = p_f->in(0)->as_CountedLoopEnd();
+  CountedLoopNode* loop_node = pre_end->loopnode();
+  if (loop_node == nullptr || !loop_node->is_pre_loop()) {
+    return nullptr;
+  }
+  return pre_end;
+}
+
+Node* CountedLoopNode::uncasted_init_trip(bool uncast) {
+  Node* init = init_trip();
+  if (uncast && init->is_CastII()) {
+    // skip over the cast added by PhaseIdealLoop::cast_incr_before_loop() when pre/post/main loops are created because
+    // it can get in the way of type propagation. For instance, the index tested by an Assertion Predicate, if the cast
+    // is not skipped over, could be (1):
+    // (AddI (CastII (AddI pre_loop_iv -2) int) 1)
+    // while without the cast, it is (2):
+    // (AddI (AddI pre_loop_iv -2) 1)
+    // which is be transformed to (3):
+    // (AddI pre_loop_iv -1)
+    // The compiler may be able to constant fold the Assertion Predicate condition for (3) but not (1)
+    assert(init->as_CastII()->carry_dependency() && skip_assertion_predicates_with_halt() == init->in(0), "casted iv phi from pre loop expected");
+    init = init->in(1);
+  }
+  return init;
 }
 
 //------------------------------get_late_ctrl----------------------------------
@@ -6064,18 +7269,25 @@ Node* PhaseIdealLoop::get_late_ctrl_with_anti_dep(LoadNode* n, Node* early, Node
   return LCA;
 }
 
-// true if CFG node d dominates CFG node n
-bool PhaseIdealLoop::is_dominator(Node *d, Node *n) {
-  if (d == n)
+// Is CFG node 'dominator' dominating node 'n'?
+bool PhaseIdealLoop::is_dominator(Node* dominator, Node* n) {
+  if (dominator == n) {
     return true;
-  assert(d->is_CFG() && n->is_CFG(), "must have CFG nodes");
-  uint dd = dom_depth(d);
+  }
+  assert(dominator->is_CFG() && n->is_CFG(), "must have CFG nodes");
+  uint dd = dom_depth(dominator);
   while (dom_depth(n) >= dd) {
-    if (n == d)
+    if (n == dominator) {
       return true;
+    }
     n = idom(n);
   }
   return false;
+}
+
+// Is CFG node 'dominator' strictly dominating node 'n'?
+bool PhaseIdealLoop::is_strict_dominator(Node* dominator, Node* n) {
+  return dominator != n && is_dominator(dominator, n);
 }
 
 //------------------------------dom_lca_for_get_late_ctrl_internal-------------
@@ -6251,6 +7463,43 @@ void PhaseIdealLoop::build_loop_late_post(Node *n) {
   build_loop_late_post_work(n, true);
 }
 
+// Class to visit all predicates in a predicate chain to find out which are dominated by a given node. Keeps track of
+// the entry to the earliest predicate that is still dominated by the given dominator. This class is used when trying to
+// legally skip all predicates when figuring out the latest placement such that a node does not interfere with Loop
+// Predication or creating a Loop Limit Check Predicate later.
+class DominatedPredicates : public UnifiedPredicateVisitor {
+  Node* const _dominator;
+  Node* _earliest_dominated_predicate_entry;
+  bool _should_continue;
+  PhaseIdealLoop* const _phase;
+
+ public:
+  DominatedPredicates(Node* dominator, Node* start_node, PhaseIdealLoop* phase)
+      : _dominator(dominator),
+        _earliest_dominated_predicate_entry(start_node),
+        _should_continue(true),
+        _phase(phase) {}
+  NONCOPYABLE(DominatedPredicates);
+
+  bool should_continue() const override {
+    return _should_continue;
+  }
+
+  // Returns the entry to the earliest predicate that is still dominated by the given dominator (all could be dominated).
+  Node* earliest_dominated_predicate_entry() const {
+    return _earliest_dominated_predicate_entry;
+  }
+
+  void visit_predicate(const Predicate& predicate) override {
+    Node* entry = predicate.entry();
+    if (_phase->is_strict_dominator(entry, _dominator)) {
+      _should_continue = false;
+    } else {
+      _earliest_dominated_predicate_entry = entry;
+    }
+  }
+};
+
 void PhaseIdealLoop::build_loop_late_post_work(Node *n, bool pinned) {
 
   if (n->req() == 2 && (n->Opcode() == Op_ConvI2L || n->Opcode() == Op_CastII) && !C->major_progress() && !_verify_only) {
@@ -6260,6 +7509,7 @@ void PhaseIdealLoop::build_loop_late_post_work(Node *n, bool pinned) {
 #ifdef ASSERT
   if (_verify_only && !n->is_CFG()) {
     // Check def-use domination.
+    // We would like to expose this check in product but it appears to be expensive.
     compute_lca_of_uses(n, get_ctrl(n), true /* verify */);
   }
 #endif
@@ -6277,8 +7527,6 @@ void PhaseIdealLoop::build_loop_late_post_work(Node *n, bool pinned) {
     case Op_DivF:
     case Op_DivD:
     case Op_ModI:
-    case Op_ModF:
-    case Op_ModD:
     case Op_LoadB:              // Same with Loads; they can sink
     case Op_LoadUB:             // during loop optimizations.
     case Op_LoadUS:
@@ -6314,7 +7562,7 @@ void PhaseIdealLoop::build_loop_late_post_work(Node *n, bool pinned) {
     }
   } else {                      // No slot zero
     if( n->is_CFG() ) {         // CFG with no slot 0 is dead
-      _loop_or_ctrl.map(n->_idx,0);    // No block setting, it's globally dead
+      _loop_or_ctrl.map(n->_idx,nullptr); // No block setting, it's globally dead
       return;
     }
     assert(!n->is_CFG() || n->outcnt() == 0, "");
@@ -6332,7 +7580,7 @@ void PhaseIdealLoop::build_loop_late_post_work(Node *n, bool pinned) {
       assert(_loop_or_ctrl[n->out(i1)->_idx] == nullptr, "all uses must also be dead");
     }
 #endif
-    _loop_or_ctrl.map(n->_idx, 0);     // This node is useless
+    _loop_or_ctrl.map(n->_idx, nullptr); // This node is useless
     _deadlist.push(n);
     return;
   }
@@ -6360,31 +7608,12 @@ void PhaseIdealLoop::build_loop_late_post_work(Node *n, bool pinned) {
 
   if (least != early) {
     // Move the node above predicates as far up as possible so a
-    // following pass of loop predication doesn't hoist a predicate
+    // following pass of Loop Predication doesn't hoist a predicate
     // that depends on it above that node.
-    Node* new_ctrl = least;
-    for (;;) {
-      if (!new_ctrl->is_Proj()) {
-        break;
-      }
-      CallStaticJavaNode* call = new_ctrl->as_Proj()->is_uncommon_trap_if_pattern(Deoptimization::Reason_none);
-      if (call == nullptr) {
-        break;
-      }
-      int req = call->uncommon_trap_request();
-      Deoptimization::DeoptReason trap_reason = Deoptimization::trap_request_reason(req);
-      if (trap_reason != Deoptimization::Reason_loop_limit_check &&
-          trap_reason != Deoptimization::Reason_predicate &&
-          trap_reason != Deoptimization::Reason_profile_predicate) {
-        break;
-      }
-      Node* c = new_ctrl->in(0)->in(0);
-      if (is_dominator(c, early) && c != early) {
-        break;
-      }
-      new_ctrl = c;
-    }
-    least = new_ctrl;
+    const PredicateIterator predicate_iterator(least);
+    DominatedPredicates dominated_predicates(early, least, this);
+    predicate_iterator.for_each(dominated_predicates);
+    least = dominated_predicates.earliest_dominated_predicate_entry();
   }
   // Try not to place code on a loop entry projection
   // which can inhibit range check elimination.
@@ -6439,6 +7668,9 @@ void PhaseIdealLoop::build_loop_late_post_work(Node *n, bool pinned) {
     _zero_trip_guard_opaque_nodes.push(n);
   }
 
+  if (!_verify_only && n->Opcode() == Op_OpaqueMultiversioning) {
+    _multiversion_opaque_nodes.push(n);
+  }
 }
 
 #ifdef ASSERT
@@ -6688,7 +7920,7 @@ void PhaseIdealLoop::get_idoms(Node* n, const uint count, Unique_Node_List& idom
 void PhaseIdealLoop::dump_idoms_in_reverse(const Node* n, const Node_List& idom_list) const {
   Node* next;
   uint padding = 3;
-  uint node_index_padding_width = static_cast<int>(log10(static_cast<double>(C->unique()))) + 1;
+  uint node_index_padding_width = (C->unique() == 0 ? 0 : static_cast<int>(log10(static_cast<double>(C->unique())))) + 1;
   for (int i = idom_list.size() - 1; i >= 0; i--) {
     if (i == 9 || i == 99) {
       padding++;
@@ -6720,6 +7952,36 @@ void PhaseIdealLoop::rpo(Node* start, Node_Stack &stk, VectorSet &visited, Node_
       stk.pop();
     }
   }
+}
+
+ConINode* PhaseIdealLoop::intcon(jint i) {
+  ConINode* node = _igvn.intcon(i);
+  set_root_as_ctrl(node);
+  return node;
+}
+
+ConLNode* PhaseIdealLoop::longcon(jlong i) {
+  ConLNode* node = _igvn.longcon(i);
+  set_root_as_ctrl(node);
+  return node;
+}
+
+ConNode* PhaseIdealLoop::makecon(const Type* t) {
+  ConNode* node = _igvn.makecon(t);
+  set_root_as_ctrl(node);
+  return node;
+}
+
+ConNode* PhaseIdealLoop::integercon(jlong l, BasicType bt) {
+  ConNode* node = _igvn.integercon(l, bt);
+  set_root_as_ctrl(node);
+  return node;
+}
+
+ConNode* PhaseIdealLoop::zerocon(BasicType bt) {
+  ConNode* node = _igvn.zerocon(bt);
+  set_root_as_ctrl(node);
+  return node;
 }
 
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1995, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 1995, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -44,6 +44,8 @@
 #include <signal.h>
 #include <string.h>
 
+#include <fcntl.h>
+#include <unistd.h>
 #include <spawn.h>
 
 #include "childproc.h"
@@ -106,7 +108,7 @@
  * Note that when using posix_spawn(3), we exec twice: first a tiny binary called
  * the jspawnhelper, then in the jspawnhelper we do the pre-exec work and exec a
  * second time, this time the target binary (similar to the "exec-twice-technique"
- * described in http://mail.openjdk.org/pipermail/core-libs-dev/2018-September/055333.html).
+ * described in https://mail.openjdk.org/pipermail/core-libs-dev/2018-September/055333.html).
  *
  * This is a JDK-specific implementation detail which just happens to be
  * implemented for jdk.lang.Process.launchMechanism=POSIX_SPAWN.
@@ -200,8 +202,7 @@ setSIGCHLDHandler(JNIEnv *env)
      * non-standard-compliant, and we shouldn't rely on it.
      *
      * References:
-     * http://www.opengroup.org/onlinepubs/7908799/xsh/exec.html
-     * http://www.pasc.org/interps/unofficial/db/p1003.1/pasc-1003.1-132.html
+     * https://pubs.opengroup.org/onlinepubs/7908799/xsh/exec.html
      */
     struct sigaction sa;
     sa.sa_handler = SIG_DFL;
@@ -329,7 +330,7 @@ releaseBytes(JNIEnv *env, jbyteArray arr, const char* parr)
   "  - Restart JVM, especially after in-place JDK updates\n" \
   "  - Check system logs for JDK-related errors\n" \
   "  - Re-install JDK to fix permission/versioning problems\n" \
-  "  - Switch to legacy launch mechanism with -Djdk.lang.Process.launchMechanism=VFORK\n"
+  "  - Switch to legacy launch mechanism with -Djdk.lang.Process.launchMechanism=FORK\n"
 
 static void
 throwIOExceptionImpl(JNIEnv *env, int errnum, const char *externalDetail, const char *internalDetail)
@@ -667,6 +668,28 @@ startChild(JNIEnv *env, jobject process, ChildStuff *c, const char *helperpath) 
     }
 }
 
+static int pipeSafely(int fd[2]) {
+    /* Pipe filedescriptors must be CLOEXEC as early as possible - ideally from the point of
+     * creation on - since at any moment a concurrent (third-party) fork() could inherit copies
+     * of these descriptors and accidentally keep the pipes open. That could cause the parent
+     * process to hang (see e.g. JDK-8377907).
+     * We use pipe2(2), if we have it. If we don't, we use pipe(2) + fcntl(2) immediately.
+     * The latter is still racy and can therefore still cause hangs as described in JDK-8377907,
+     * but at least the dangerous time window is as short as we can make it.
+     */
+    int rc = -1;
+#ifdef HAVE_PIPE2
+    rc = pipe2(fd, O_CLOEXEC);
+#else
+    rc = pipe(fd);
+    if (rc == 0) {
+        fcntl(fd[0], F_SETFD, FD_CLOEXEC);
+        fcntl(fd[1], F_SETFD, FD_CLOEXEC);
+    }
+#endif /* HAVE_PIPE2 */
+    return rc;
+}
+
 JNIEXPORT jint JNICALL
 Java_java_lang_ProcessImpl_forkAndExec(JNIEnv *env,
                                        jobject process,
@@ -728,14 +751,33 @@ Java_java_lang_ProcessImpl_forkAndExec(JNIEnv *env,
     fds = (*env)->GetIntArrayElements(env, std_fds, NULL);
     if (fds == NULL) goto Catch;
 
-    if ((fds[0] == -1 && pipe(in)  < 0) ||
-        (fds[1] == -1 && pipe(out) < 0) ||
-        (fds[2] == -1 && pipe(err) < 0) ||
-        (pipe(childenv) < 0) ||
-        (pipe(fail) < 0)) {
-        throwInternalIOException(env, errno, "Bad file descriptor", c->mode);
-        goto Catch;
+    if (mode == MODE_FORK || mode == MODE_VFORK) {
+        /* We cannot downport the full breadth of JDK-8377907 to JDK 25 and earlier, since such
+         * a change (including prerequisites) would be far too invasive for LTS releases. We
+         * therefore only downport a very small part of it, namely the fix for the FORK/VFORK
+         * modes. Fixing FORK/VFORK just requires us to open pipes with CLOEXEC. Fixing the
+         * POSIX_SPAWN mode, otoh, would require rewriting large parts of the spawn layer
+         * (see JDK-8377907).
+         */
+        if ((fds[0] == -1 && pipeSafely(in)  < 0) ||
+            (fds[1] == -1 && pipeSafely(out) < 0) ||
+            (fds[2] == -1 && pipeSafely(err) < 0) ||
+            (pipeSafely(childenv) < 0) ||
+            (pipeSafely(fail) < 0)) {
+            throwInternalIOException(env, errno, "Bad file descriptor", mode);
+            goto Catch;
+        }
+    } else {
+        if ((fds[0] == -1 && pipe(in)  < 0) ||
+            (fds[1] == -1 && pipe(out) < 0) ||
+            (fds[2] == -1 && pipe(err) < 0) ||
+            (pipe(childenv) < 0) ||
+            (pipe(fail) < 0)) {
+            throwInternalIOException(env, errno, "Bad file descriptor", mode);
+            goto Catch;
+        }
     }
+
     c->fds[0] = fds[0];
     c->fds[1] = fds[1];
     c->fds[2] = fds[2];

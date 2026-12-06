@@ -167,7 +167,7 @@ protected:
     } static data;
 
     /* StartThread function */
-    static DWORD WINAPI __stdcall ThreadProc(void *param);
+    static DWORD WINAPI ThreadProc(void *param);
 };
 
 /* MidiIn_OpenHelper class implementation
@@ -197,7 +197,7 @@ MidiIn_OpenHelper::Data::~Data() {
     // - Windows will do during process shutdown
 }
 
-DWORD WINAPI __stdcall MidiIn_OpenHelper::ThreadProc(void *param) {
+DWORD WINAPI MidiIn_OpenHelper::ThreadProc(void *param) {
     while (1) {
         // wait for something to do
         ::WaitForSingleObject(data.doEvent, INFINITE);
@@ -303,7 +303,7 @@ INT32 prepareBuffers(MidiDeviceHandle* handle) {
     }
     sysex = (SysExQueue*) handle->longBuffers;
     for (i = 0; i<sysex->count; i++) {
-        MIDIHDR* hdr = &(sysex->header[i]);
+        MIDIHDR* hdr = &(sysex->headerInfo[i].header);
         midiInPrepareHeader((HMIDIIN) handle->deviceHandle, hdr, sizeof(MIDIHDR));
         err = midiInAddBuffer((HMIDIIN) handle->deviceHandle, hdr, sizeof(MIDIHDR));
     }
@@ -322,7 +322,7 @@ INT32 unprepareBuffers(MidiDeviceHandle* handle) {
     }
     sysex = (SysExQueue*) handle->longBuffers;
     for (i = 0; i<sysex->count; i++) {
-        err = midiInUnprepareHeader((HMIDIIN) handle->deviceHandle, &(sysex->header[i]), sizeof(MIDIHDR));
+        err = midiInUnprepareHeader((HMIDIIN) handle->deviceHandle, &(sysex->headerInfo[i].header), sizeof(MIDIHDR));
     }
     MIDIIN_CHECK_ERROR;
     return (INT32) err;
@@ -504,7 +504,7 @@ void MIDI_IN_ReleaseMessage(MidiDeviceHandle* handle, MidiMessage* msg) {
     }
     sysex = (SysExQueue*) handle->longBuffers;
     if (msg->type == LONG_MESSAGE && sysex) {
-        MIDIHDR* hdr = &(sysex->header[msg->data.l.index]);
+        MIDIHDR* hdr = &(sysex->headerInfo[msg->data.l.index].header);
         //fprintf(stdout, "ReleaseMessage index %d\n", msg->data.l.index); fflush(stdout);
         hdr->dwBytesRecorded = 0;
         midiInAddBuffer((HMIDIIN) handle->deviceHandle, hdr, sizeof(MIDIHDR));

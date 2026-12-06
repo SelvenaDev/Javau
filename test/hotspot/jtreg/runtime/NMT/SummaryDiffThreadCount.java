@@ -61,6 +61,6 @@ public class SummaryDiffThreadCount {
 
         // Trailing '+' is needed to check that NMT now reports that now we have more threads than it
         // was during the baseline.
-        output.shouldMatch("thread #\\d+ \\+");
+        output.shouldMatch("threads #\\d+ \\+");
     }
 }

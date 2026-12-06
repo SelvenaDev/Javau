@@ -291,6 +291,10 @@ public final class XSLTC {
         }
     }
 
+    boolean hasExtensionClassLoader() {
+        return _extensionClassLoader != null;
+    }
+
     /*
      * Function loads an external extension function.
      * The filtering of function types (external,internal) takes place in FunctionCall class

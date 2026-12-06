@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2023, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -20,7 +20,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-#include "precompiled.hpp"
+
 #include "classfile/vmClasses.hpp"
 #include "memory/resourceArea.hpp"
 #include "oops/constantPool.hpp"
@@ -44,17 +44,18 @@ TEST_VM(ConstantPoolCache, print_on) {
   const char* output = ss.freeze();
   static const char* const expected_strings[] = {
     // Method entry tests:
-    "this", "bytecode 1:", "bytecode 2:", "cp index:", "F1:", "F2:",
-    "method:", "flag values:", "tos:", "local signature:", "has appendix:",
-    "forced virtual:", "final:", "virtual final:", "resolution failed:",
-    "num parameters:",
+    "Klass:", "Method:", "CP Index:", "Resolved References Index:", "Table Index:",
+    "TOS:", "Number of Parameters:", "Is Virtual Final:", "Is Final", "Is Forced Virtual",
+    "Has Appendix:", "Has Local Signature", "Bytecode 1:", "Bytecode 2:",
 
     // field entry test
-    "volatile:", "field index:",
+    "Offset:", "Field Index:", "CP Index:", "TOS:", "Is Final:", "Is Volatile:",
+    "Put Bytecode:", "Get Bytecode:",
     nullptr
   };
 
   for (int i = 0; expected_strings[i] != nullptr; i++) {
     ASSERT_THAT(output, testing::HasSubstr(expected_strings[i]));
   }
+
 }

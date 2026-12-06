@@ -23,7 +23,7 @@
 
 /*
  * @test
- * @bug 4052440 8000273 8062588 8210406 8356040
+ * @bug 4052440 8000273 8062588 8210406 8174269 8356040
  * @summary LocaleNameProvider tests
  * @library providersrc/foobarutils
  *          providersrc/barprovider
@@ -31,7 +31,7 @@
  *          java.base/sun.util.resources
  * @build com.foobar.Utils
  *        com.bar.*
- * @run junit/othervm -Djava.locale.providers=JRE,SPI LocaleNameProviderTest
+ * @run junit/othervm -Djava.locale.providers=CLDR,SPI LocaleNameProviderTest
  */
 
 import java.util.ArrayList;
@@ -119,14 +119,15 @@ public class LocaleNameProviderTest extends ProviderTest {
         Locale[] availloc = Locale.availableLocales()
                 .filter(l -> l.getLanguage().equals("ja"))
                 .toArray(Locale[]::new);
-        List<Locale> jreimplloc = Arrays.stream(LocaleProviderAdapter.forJRE().getLocaleNameProvider().getAvailableLocales())
+        List<Locale> jreimplloc = Arrays.stream(LocaleProviderAdapter.forType(LocaleProviderAdapter.Type.CLDR)
+                        .getLocaleNameProvider().getAvailableLocales())
                 .filter(l -> l.getLanguage().equals("ja"))
                 .toList();
         List<Locale> providerloc = Arrays.asList(LNP.getAvailableLocales());
 
         for (Locale target : availloc) {
             // pure JRE implementation
-            OpenListResourceBundle rb = ((ResourceBundleBasedAdapter) LocaleProviderAdapter.forJRE()).getLocaleData().getLocaleNames(target);
+            OpenListResourceBundle rb = ((ResourceBundleBasedAdapter) LocaleProviderAdapter.forType(LocaleProviderAdapter.Type.CLDR)).getLocaleData().getLocaleNames(target);
             boolean jreSupportsTarget = jreimplloc.contains(target);
             boolean providerSupportsTarget = providerloc.contains(target);
             for (Locale test : availloc) {

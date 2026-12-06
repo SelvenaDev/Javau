@@ -28,17 +28,16 @@
  *      6464154 6523983 6206031 4960438 6631352 6631966 6850957 6850958
  *      4947220 7018606 7034570 4244896 5049299 8003488 8054494 8058464
  *      8067796 8224905 8263729 8265173 8272600 8231297 8282219 8285517
- *      8352533 8368192
+ *      8352533 8368192 8377907
  * @key intermittent
  * @summary Basic tests for Process and Environment Variable code
  * @modules java.base/java.lang:open
  *          java.base/java.io:open
- *          java.base/jdk.internal.misc
  * @requires !vm.musl
  * @requires vm.flagless
  * @library /test/lib
- * @run main/othervm/native/timeout=360 -Djava.security.manager=allow Basic
- * @run main/othervm/native/timeout=360 -Djava.security.manager=allow -Djdk.lang.Process.launchMechanism=fork Basic
+ * @run main/othervm/native/timeout=360 Basic
+ * @run main/othervm/native/timeout=360 -Djdk.lang.Process.launchMechanism=fork Basic
  * @author Martin Buchholz
  */
 
@@ -47,9 +46,21 @@
  * @modules java.base/java.lang:open
  *          java.base/java.io:open
  *          java.base/jdk.internal.misc
- * @requires (os.family == "linux" & !vm.musl)
+ * @requires !vm.musl
+ * @requires vm.flagless
  * @library /test/lib
- * @run main/othervm/timeout=300 -Djava.security.manager=allow -Djdk.lang.Process.launchMechanism=posix_spawn Basic
+ * @run main/othervm/timeout=300 -Djdk.lang.Process.launchMechanism=posix_spawn Basic
+ */
+
+/*
+ * @test
+ * @modules java.base/java.lang:open
+ *          java.base/java.io:open
+ *          java.base/jdk.internal.misc
+ * @requires (os.family == "linux" & !vm.musl)
+ * @requires vm.flagless
+ * @library /test/lib
+ * @run main/othervm/timeout=300 -Djdk.lang.Process.launchMechanism=vfork Basic
  */
 
 import java.lang.ProcessBuilder.Redirect;
@@ -57,7 +68,6 @@ import java.lang.ProcessHandle;
 import static java.lang.ProcessBuilder.Redirect.*;
 
 import java.io.*;
-import java.lang.reflect.Field;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -66,7 +76,6 @@ import java.nio.file.StandardCopyOption;
 import java.util.*;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.security.*;
 import java.util.regex.Pattern;
 import java.util.regex.Matcher;
 import static java.lang.System.getenv;
@@ -88,8 +97,8 @@ public class Basic {
     static final String libpath = System.getenv("LIBPATH");
 
     /* Used for regex String matching for long error messages */
-    static final String PERMISSION_DENIED_ERROR_MSG = "(Permission denied|error=13)";
-    static final String NO_SUCH_FILE_ERROR_MSG = "(No such file|error=2)";
+    static final String PERMISSION_DENIED_ERROR_MSG = "(Permission denied|error:13)";
+    static final String NO_SUCH_FILE_ERROR_MSG = "(No such file|error:2)";
     static final String SPAWNHELPER_FAILURE_MSG = "(Possible reasons:)";
 
     /**
@@ -215,7 +224,7 @@ public class Basic {
 
     private static String winEnvFilter(String env) {
         return env.replaceAll("\r", "")
-            .replaceAll("(?m)^(?:COMSPEC|PROMPT|PATHEXT)=.*\n","");
+            .replaceAll("(?m)^(?:COMSPEC|PROMPT|PATHEXT|PROCESSOR_ARCHITECTURE)=.*\n","");
     }
 
     private static String unixEnvProg() {
@@ -699,7 +708,7 @@ public class Basic {
         public static String path() { return path; }
         private static final String path = path0();
         private static String path0(){
-            if (!Platform.isBusybox("/bin/true")) {
+            if (!Files.isSymbolicLink(Paths.get("/bin/true"))) {
                 return "/bin/true";
             } else {
                 File trueExe = new File("true");
@@ -714,7 +723,7 @@ public class Basic {
         public static String path() { return path; }
         private static final String path = path0();
         private static String path0(){
-            if (!Platform.isBusybox("/bin/false")) {
+            if (!Files.isSymbolicLink(Paths.get("/bin/false"))) {
                 return "/bin/false";
             } else {
                 File falseExe = new File("false");
@@ -811,6 +820,14 @@ public class Basic {
      */
     private static String removeAixExpectedVars(String vars) {
         return vars.replace("AIXTHREAD_GUARDPAGES=0,", "");
+    }
+
+    /* Only used for Windows AArch64 --
+     * Windows AArch64 adds the variable PROCESSOR_ARCHITECTURE=ARM64 to the environment.
+     * Remove it from the list of env variables
+     */
+    private static String removeWindowsAArch64ExpectedVars(String vars) {
+        return vars.replace("PROCESSOR_ARCHITECTURE=ARM64,", "");
     }
 
     private static String sortByLinesWindowsly(String text) {
@@ -1227,74 +1244,17 @@ public class Basic {
         }
 
         //----------------------------------------------------------------
-        // Test security implications of I/O redirection
+        // Default: should go to pipes (use a fresh ProcessBuilder)
         //----------------------------------------------------------------
-
-        // Read access to current directory is always granted;
-        // So create a tmpfile for input instead.
-        final File tmpFile = File.createTempFile("Basic", "tmp");
-        setFileContents(tmpFile, "standard input");
-
-        final Policy policy = new Policy();
-        Policy.setPolicy(policy);
-        System.setSecurityManager(new SecurityManager());
-        try {
-            final Permission xPermission
-                = new FilePermission("<<ALL FILES>>", "execute");
-            final Permission rxPermission
-                = new FilePermission("<<ALL FILES>>", "read,execute");
-            final Permission wxPermission
-                = new FilePermission("<<ALL FILES>>", "write,execute");
-            final Permission rwxPermission
-                = new FilePermission("<<ALL FILES>>", "read,write,execute");
-
-            THROWS(SecurityException.class,
-                   () -> { policy.setPermissions(xPermission);
-                           redirectIO(pb, from(tmpFile), PIPE, PIPE);
-                           pb.start();},
-                   () -> { policy.setPermissions(rxPermission);
-                           redirectIO(pb, PIPE, to(ofile), PIPE);
-                           pb.start();},
-                   () -> { policy.setPermissions(rxPermission);
-                           redirectIO(pb, PIPE, PIPE, to(efile));
-                           pb.start();});
-
-            {
-                policy.setPermissions(rxPermission);
-                redirectIO(pb, from(tmpFile), PIPE, PIPE);
-                ProcessResults r = run(pb);
-                equal(r.out(), "standard output");
-                equal(r.err(), "standard error");
-            }
-
-            {
-                policy.setPermissions(wxPermission);
-                redirectIO(pb, PIPE, to(ofile), to(efile));
-                Process p = pb.start();
-                new PrintStream(p.getOutputStream()).print("standard input");
-                p.getOutputStream().close();
-                ProcessResults r = run(p);
-                policy.setPermissions(rwxPermission);
-                equal(fileContents(ofile), "standard output");
-                equal(fileContents(efile), "standard error");
-            }
-
-            {
-                policy.setPermissions(rwxPermission);
-                redirectIO(pb, from(tmpFile), to(ofile), to(efile));
-                ProcessResults r = run(pb);
-                policy.setPermissions(rwxPermission);
-                equal(fileContents(ofile), "standard output");
-                equal(fileContents(efile), "standard error");
-            }
-
-        } finally {
-            policy.setPermissions(new RuntimePermission("setSecurityManager"));
-            System.setSecurityManager(null);
-            tmpFile.delete();
-            ifile.delete();
-            ofile.delete();
-            efile.delete();
+        {
+            ProcessBuilder pb2 = new ProcessBuilder(childArgs);
+            Process p = pb2.start();
+            new PrintStream(p.getOutputStream()).print("standard input");
+            p.getOutputStream().close();
+            ProcessResults r = run(p);
+            equal(r.exitValue(), 0);
+            equal(r.out, "standard output");
+            equal(r.err, "standard error");
         }
     }
 
@@ -1333,6 +1293,8 @@ public class Basic {
             System.out.println("This appears to be a Unix system.");
         if (UnicodeOS.is())
             System.out.println("This appears to be a Unicode-based OS.");
+
+        System.out.println("Using:" + System.getProperty("jdk.lang.Process.launchMechanism"));
 
         try { testIORedirection(); }
         catch (Throwable t) { unexpected(t); }
@@ -1393,6 +1355,9 @@ public class Basic {
             }
             if (AIX.is()) {
                 result = removeAixExpectedVars(result);
+            }
+            if (Windows.is() && Platform.isAArch64()) {
+                result = removeWindowsAArch64ExpectedVars(result);
             }
             equal(result, expected);
         } catch (Throwable t) { unexpected(t); }
@@ -1906,6 +1871,9 @@ public class Basic {
             if (AIX.is()) {
                 commandOutput = removeAixExpectedVars(commandOutput);
             }
+            if (Windows.is() && Platform.isAArch64()) {
+                commandOutput = removeWindowsAArch64ExpectedVars(commandOutput);
+            }
             equal(commandOutput, expected);
             if (Windows.is()) {
                 ProcessBuilder pb = new ProcessBuilder(childArgs);
@@ -1913,7 +1881,11 @@ public class Basic {
                 pb.environment().put("SystemRoot", systemRoot);
                 pb.environment().put("=ExitValue", "3");
                 pb.environment().put("=C:", "\\");
-                equal(commandOutput(pb), expected);
+                commandOutput = commandOutput(pb);
+                if (Platform.isAArch64()) {
+                    commandOutput = removeWindowsAArch64ExpectedVars(commandOutput);
+                }
+                equal(commandOutput, expected);
             }
         } catch (Throwable t) { unexpected(t); }
 
@@ -1964,6 +1936,9 @@ public class Basic {
             }
             if (AIX.is()) {
                 commandOutput = removeAixExpectedVars(commandOutput);
+            }
+            if (Windows.is() && Platform.isAArch64()) {
+                commandOutput = removeWindowsAArch64ExpectedVars(commandOutput);
             }
             check(commandOutput.equals(Windows.is()
                     ? "LC_ALL=C,SystemRoot="+systemRoot+","
@@ -2374,89 +2349,6 @@ public class Basic {
         new File("emptyCommand").delete();
 
         //----------------------------------------------------------------
-        // Check for correct security permission behavior
-        //----------------------------------------------------------------
-        final Policy policy = new Policy();
-        Policy.setPolicy(policy);
-        System.setSecurityManager(new SecurityManager());
-
-        try {
-            // No permissions required to CREATE a ProcessBuilder
-            policy.setPermissions(/* Nothing */);
-            new ProcessBuilder("env").directory(null).directory();
-            new ProcessBuilder("env").directory(new File("dir")).directory();
-            new ProcessBuilder("env").command("??").command();
-        } catch (Throwable t) { unexpected(t); }
-
-        THROWS(SecurityException.class,
-               () -> { policy.setPermissions(/* Nothing */);
-                       System.getenv("foo");},
-               () -> { policy.setPermissions(/* Nothing */);
-                       System.getenv();},
-               () -> { policy.setPermissions(/* Nothing */);
-                       new ProcessBuilder("echo").start();},
-               () -> { policy.setPermissions(/* Nothing */);
-                       Runtime.getRuntime().exec("echo");},
-               () -> { policy.setPermissions(
-                               new RuntimePermission("getenv.bar"));
-                       System.getenv("foo");});
-
-        try {
-            policy.setPermissions(new RuntimePermission("getenv.foo"));
-            System.getenv("foo");
-
-            policy.setPermissions(new RuntimePermission("getenv.*"));
-            System.getenv("foo");
-            System.getenv();
-            new ProcessBuilder().environment();
-        } catch (Throwable t) { unexpected(t); }
-
-
-        final Permission execPermission
-            = new FilePermission("<<ALL FILES>>", "execute");
-
-        THROWS(SecurityException.class,
-               () -> { // environment permission by itself insufficient
-                       policy.setPermissions(new RuntimePermission("getenv.*"));
-                       ProcessBuilder pb = new ProcessBuilder("env");
-                       pb.environment().put("foo","bar");
-                       pb.start();},
-               () -> { // exec permission by itself insufficient
-                       policy.setPermissions(execPermission);
-                       ProcessBuilder pb = new ProcessBuilder("env");
-                       pb.environment().put("foo","bar");
-                       pb.start();});
-
-        try {
-            // Both permissions? OK.
-            policy.setPermissions(new RuntimePermission("getenv.*"),
-                                  execPermission);
-            ProcessBuilder pb = new ProcessBuilder("env");
-            pb.environment().put("foo","bar");
-            Process p = pb.start();
-            closeStreams(p);
-        } catch (IOException e) { // OK
-        } catch (Throwable t) { unexpected(t); }
-
-        try {
-            // Don't need environment permission unless READING environment
-            policy.setPermissions(execPermission);
-            Runtime.getRuntime().exec("env", new String[]{});
-        } catch (IOException e) { // OK
-        } catch (Throwable t) { unexpected(t); }
-
-        try {
-            // Don't need environment permission unless READING environment
-            policy.setPermissions(execPermission);
-            new ProcessBuilder("env").start();
-        } catch (IOException e) { // OK
-        } catch (Throwable t) { unexpected(t); }
-
-        // Restore "normal" state without a security manager
-        policy.setPermissions(new RuntimePermission("setSecurityManager"));
-        System.setSecurityManager(null);
-
-        //----------------------------------------------------------------
         // Check that Process.isAlive() &
         // Process.waitFor(0, TimeUnit.MILLISECONDS) work as expected.
         //----------------------------------------------------------------
@@ -2730,38 +2622,6 @@ public class Basic {
         } catch (Throwable t) { unexpected(t); }
     }
 
-    //----------------------------------------------------------------
-    // A Policy class designed to make permissions fiddling very easy.
-    //----------------------------------------------------------------
-    @SuppressWarnings("removal")
-    private static class Policy extends java.security.Policy {
-        static final java.security.Policy DEFAULT_POLICY = java.security.Policy.getPolicy();
-
-        private Permissions perms;
-
-        public void setPermissions(Permission...permissions) {
-            perms = new Permissions();
-            for (Permission permission : permissions)
-                perms.add(permission);
-        }
-
-        public Policy() { setPermissions(/* Nothing */); }
-
-        public PermissionCollection getPermissions(CodeSource cs) {
-            return perms;
-        }
-
-        public PermissionCollection getPermissions(ProtectionDomain pd) {
-            return perms;
-        }
-
-        public boolean implies(ProtectionDomain pd, Permission p) {
-            return perms.implies(p) || DEFAULT_POLICY.implies(pd, p);
-        }
-
-        public void refresh() {}
-    }
-
     private static class StreamAccumulator extends Thread {
         private final InputStream is;
         private final StringBuilder sb = new StringBuilder();
@@ -2889,17 +2749,6 @@ public class Basic {
                 else unexpected(t);}}
 
     static boolean isLocked(BufferedInputStream bis) throws Exception {
-        Field lockField = BufferedInputStream.class.getDeclaredField("lock");
-        lockField.setAccessible(true);
-        var lock = (jdk.internal.misc.InternalLock) lockField.get(bis);
-        if (lock != null) {
-            if (lock.tryLock()) {
-                lock.unlock();
-                return false;
-            } else {
-                return true;
-            }
-        }
         return new Thread() {
             volatile boolean unlocked;
 

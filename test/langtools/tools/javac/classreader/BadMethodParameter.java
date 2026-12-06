@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2023, Alphabet LLC. All rights reserved.
+ * Copyright (c) 2024, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -29,17 +30,15 @@
  * @modules
  *      jdk.compiler/com.sun.tools.javac.api
  *      jdk.compiler/com.sun.tools.javac.main
- *      java.base/jdk.internal.classfile
- *      java.base/jdk.internal.classfile.attribute
  * @build toolbox.ToolBox toolbox.JavacTask
  * @run main BadMethodParameter
  */
 
-import jdk.internal.classfile.ClassModel;
-import jdk.internal.classfile.ClassTransform;
-import jdk.internal.classfile.Classfile;
-import jdk.internal.classfile.MethodTransform;
-import jdk.internal.classfile.attribute.MethodParametersAttribute;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.ClassTransform;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.MethodTransform;
+import java.lang.classfile.attribute.MethodParametersAttribute;
 
 import toolbox.JavacTask;
 import toolbox.Task;
@@ -132,7 +131,8 @@ public class BadMethodParameter extends TestRunner {
 
     private static void transform(Path path) throws IOException {
         byte[] bytes = Files.readAllBytes(path);
-        ClassModel classModel = Classfile.parse(bytes);
+        ClassFile cf = ClassFile.of();
+        ClassModel classModel = cf.parse(bytes);
         MethodTransform methodTransform =
                 (mb, me) -> {
                     if (me instanceof MethodParametersAttribute mp) {
@@ -146,7 +146,7 @@ public class BadMethodParameter extends TestRunner {
                 };
 
         ClassTransform classTransform = ClassTransform.transformingMethods(methodTransform);
-        bytes = classModel.transform(classTransform);
+        bytes = cf.transformClass(classModel, classTransform);
         Files.write(path, bytes);
     }
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2023, 2024, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -22,7 +22,7 @@
  */
 
 /* @test
- * @bug 8295753
+ * @bug 8295753 8306882
  * @summary Verify correct operation of Path.toRealPath
  * @library .. /test/lib
  * @build ToRealPath jdk.test.lib.Platform
@@ -33,6 +33,8 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.Set;
 
 import jdk.test.lib.Platform;
 
@@ -51,6 +53,7 @@ public class ToRealPath {
     static final Path SUBDIR;
     static final Path FILE;
     static final Path LINK;
+    static final Set<Path> extraDeletions;
 
     static {
         try {
@@ -58,13 +61,14 @@ public class ToRealPath {
             SUBDIR = Files.createDirectory(DIR.resolve("subdir"));
             FILE = Files.createFile(DIR.resolve("foo"));
             LINK = DIR.resolve("link");
-            SUPPORTS_LINKS = TestUtil.supportsLinks(DIR);
+            SUPPORTS_LINKS = TestUtil.supportsSymbolicLinks(DIR);
+            extraDeletions = new HashSet<Path>();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
     };
 
-    public boolean supportsLinks() {
+    public boolean supportsSymbolicLinks() {
         return SUPPORTS_LINKS;
     }
 
@@ -87,7 +91,7 @@ public class ToRealPath {
                      () -> doesNotExist.toRealPath(NOFOLLOW_LINKS));
     }
 
-    @EnabledIf("supportsLinks")
+    @EnabledIf("supportsSymbolicLinks")
     @Test
     public void shouldResolveLinks() throws IOException {
         Path resolvedFile = FILE;
@@ -110,7 +114,7 @@ public class ToRealPath {
     }
 
     @Test
-    @EnabledIf("supportsLinks")
+    @EnabledIf("supportsSymbolicLinks")
     public void shouldNotResolveLinks() throws IOException {
         Files.createSymbolicLink(LINK, FILE.toAbsolutePath());
         assertEquals(LINK.toRealPath(NOFOLLOW_LINKS).getFileName(),
@@ -140,6 +144,66 @@ public class ToRealPath {
     public void eliminateDotsNoFollow() throws IOException {
         assertEquals(SUBDIR.resolve("..").toRealPath(NOFOLLOW_LINKS),
                      DIR.toRealPath(NOFOLLOW_LINKS));
+    }
+
+    @Test
+    @EnabledIf("supportsSymbolicLinks")
+    public void noCollapseDots1() throws IOException {
+        Path subPath = DIR.resolve(Path.of("dir", "subdir"));
+        Path sub = Files.createDirectories(subPath);
+        System.out.println("sub: " + sub);
+        Files.createSymbolicLink(LINK, sub);
+        System.out.println("LINK: " + LINK + " -> " + sub);
+        Path p = Path.of("..", "..", FILE.getFileName().toString());
+        System.out.println("p: " + p);
+        Path path = LINK.resolve(p);
+        System.out.println("path:      " + path);
+        if (Platform.isWindows() && Files.notExists(path)) {
+            Files.createFile(path);
+            extraDeletions.add(path);
+        }
+        System.out.println("no follow: " + path.toRealPath(NOFOLLOW_LINKS));
+        if (Platform.isWindows())
+            assertTrue(Files.isSameFile(path.toRealPath(NOFOLLOW_LINKS), path));
+        else
+            assertEquals(path.toRealPath(NOFOLLOW_LINKS), path);
+
+        Files.delete(sub);
+        Files.delete(sub.getParent());
+        Files.delete(LINK);
+    }
+
+    @Test
+    @EnabledIf("supportsSymbolicLinks")
+    public void noCollapseDots2() throws IOException {
+        Path subPath = DIR.resolve(Path.of("dir", "subdir"));
+        Path sub = Files.createDirectories(subPath);
+        Path out = Files.createFile(DIR.resolve(Path.of("out.txt")));
+        Path aaa = DIR.resolve(Path.of("aaa"));
+        Files.createSymbolicLink(aaa, sub);
+        System.out.println("aaa: " + aaa + " -> " + sub);
+        Path bbb = DIR.resolve(Path.of("bbb"));
+        Files.createSymbolicLink(bbb, sub);
+        System.out.println("bbb: " + bbb + " -> " + sub);
+        Path p = Path.of("aaa", "..", "..", "bbb", "..", "..", "out.txt");
+        Path path = DIR.resolve(p);
+        System.out.println("path:      " + path);
+        if (Platform.isWindows() && Files.notExists(path)) {
+            Files.createFile(path);
+            extraDeletions.add(path);
+        }
+        System.out.println("no follow: " + path.toRealPath(NOFOLLOW_LINKS));
+        if (Platform.isWindows())
+            assertTrue(Files.isSameFile(path.toRealPath(NOFOLLOW_LINKS), path));
+        else
+            assertEquals(path.toRealPath(NOFOLLOW_LINKS), path);
+        System.out.println(path.toRealPath());
+
+        Files.delete(sub);
+        Files.delete(sub.getParent());
+        Files.delete(out);
+        Files.delete(aaa);
+        Files.delete(bbb);
     }
 
     @Test
@@ -180,12 +244,16 @@ public class ToRealPath {
         assertEquals(noFollow.getName(nc - 4), Path.of("theLink"));
         assertEquals(noFollow.getName(nc - 1), Path.of("theTarget"));
 
+        Files.delete(theLink);
         Files.delete(theTarget);
     }
 
     @AfterAll
     public static void cleanup() throws IOException {
-        Files.delete(SUBDIR);
         Files.delete(FILE);
+        Files.delete(SUBDIR);
+        Files.delete(DIR);
+        for (Path p : extraDeletions)
+            Files.deleteIfExists(p);
     }
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2023, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -22,17 +22,21 @@
  *
  */
 
-#include "precompiled.hpp"
 #include "gc/shared/bufferNode.hpp"
-#include "utilities/debug.hpp"
 #include "memory/allocation.inline.hpp"
+#include "utilities/debug.hpp"
 
 #include <new>
 
-BufferNode::AllocatorConfig::AllocatorConfig(size_t size) : _buffer_capacity(size) {}
+BufferNode::AllocatorConfig::AllocatorConfig(size_t size)
+  : _buffer_capacity(size)
+{
+  assert(size >= 1, "Invalid buffer capacity %zu", size);
+  assert(size <= max_size(), "Invalid buffer capacity %zu", size);
+}
 
 void* BufferNode::AllocatorConfig::allocate() {
-  size_t byte_size = _buffer_capacity * sizeof(void*);
+  size_t byte_size = buffer_capacity() * sizeof(void*);
   return NEW_C_HEAP_ARRAY(char, buffer_offset() + byte_size, mtGC);
 }
 
@@ -51,12 +55,15 @@ size_t BufferNode::Allocator::free_count() const {
 }
 
 BufferNode* BufferNode::Allocator::allocate() {
-  return ::new (_free_list.allocate()) BufferNode();
+  auto internal_capacity = static_cast<InternalSizeType>(buffer_capacity());
+  return ::new (_free_list.allocate()) BufferNode(internal_capacity);
 }
 
 void BufferNode::Allocator::release(BufferNode* node) {
   assert(node != nullptr, "precondition");
   assert(node->next() == nullptr, "precondition");
+  assert(node->capacity() == buffer_capacity(),
+         "Wrong size %zu, expected %zu", node->capacity(), buffer_capacity());
   node->~BufferNode();
   _free_list.release(node);
 }

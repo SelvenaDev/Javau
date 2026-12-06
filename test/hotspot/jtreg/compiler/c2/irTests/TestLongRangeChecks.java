@@ -29,7 +29,7 @@ import java.util.Objects;
 
 /*
  * @test
- * @bug 8259609 8276116
+ * @bug 8259609 8276116 8311932
  * @summary C2: optimize long range checks in long counted loops
  * @library /test/lib /
  * @requires vm.compiler2.enabled
@@ -38,9 +38,9 @@ import java.util.Objects;
 
 public class TestLongRangeChecks {
     public static void main(String[] args) {
-        TestFramework.runWithFlags("-XX:-UseCountedLoopSafepoints");
-        TestFramework.runWithFlags("-XX:+UseCountedLoopSafepoints", "-XX:LoopStripMiningIter=1");
-        TestFramework.runWithFlags("-XX:+UseCountedLoopSafepoints", "-XX:LoopStripMiningIter=1000");
+        TestFramework.runWithFlags("-XX:+TieredCompilation", "-XX:-UseCountedLoopSafepoints", "-XX:LoopUnrollLimit=0");
+        TestFramework.runWithFlags("-XX:+TieredCompilation", "-XX:+UseCountedLoopSafepoints", "-XX:LoopStripMiningIter=1", "-XX:LoopUnrollLimit=0");
+        TestFramework.runWithFlags("-XX:+TieredCompilation", "-XX:+UseCountedLoopSafepoints", "-XX:LoopStripMiningIter=1000", "-XX:LoopUnrollLimit=0");
     }
 
 
@@ -84,8 +84,13 @@ public class TestLongRangeChecks {
     }
 
     @Test
-    @IR(counts = { IRNode.LOOP, "1" })
-    @IR(failOn = { IRNode.COUNTED_LOOP})
+    // This is a negative test: the range check cannot be currently optimized
+    // because the index expression scale * i + offset contains short scaling
+    // (see PhaseIdealLoop::is_scaled_iv) and is thus not a candidate for long
+    // range check transformations. The two rules below verify that range check
+    // optimization does NOT take place.
+    @IR(failOn = { IRNode.LOOP})
+    @IR(counts = { IRNode.COUNTED_LOOP, "1"})
     public static void testStridePosScalePosInIntLoop2(int start, int stop, long length, long offset) {
         final int scale = 2;
         final int stride = 1;
@@ -135,8 +140,13 @@ public class TestLongRangeChecks {
     }
 
     @Test
-    @IR(counts = { IRNode.LOOP, "1" })
-    @IR(failOn = { IRNode.COUNTED_LOOP})
+    // This is a negative test: the range check cannot be currently optimized
+    // because the index expression scale * i + offset contains short scaling
+    // (see PhaseIdealLoop::is_scaled_iv) and is thus not a candidate for long
+    // range check transformations. The two rules below verify that range check
+    // optimization does NOT take place.
+    @IR(failOn = { IRNode.LOOP})
+    @IR(counts = { IRNode.COUNTED_LOOP, "1"})
     public static void testStrideNegScaleNegInIntLoop2(int start, int stop, long length, long offset) {
         final int scale = -2;
         final int stride = 1;
@@ -184,8 +194,13 @@ public class TestLongRangeChecks {
     }
 
     @Test
-    @IR(counts = { IRNode.LOOP, "1" })
-    @IR(failOn = { IRNode.COUNTED_LOOP})
+    // This is a negative test: the range check cannot be currently optimized
+    // because the index expression scale * i + offset contains short scaling
+    // (see PhaseIdealLoop::is_scaled_iv) and is thus not a candidate for long
+    // range check transformations. The two rules below verify that range check
+    // optimization does NOT take place.
+    @IR(failOn = { IRNode.LOOP})
+    @IR(counts = { IRNode.COUNTED_LOOP, "1"})
     public static void testStrideNegScalePosInIntLoop2(int start, int stop, long length, long offset) {
         final int scale = 2;
         final int stride = 1;
@@ -232,8 +247,13 @@ public class TestLongRangeChecks {
     }
 
     @Test
-    @IR(counts = { IRNode.LOOP, "1"})
-    @IR(failOn = { IRNode.COUNTED_LOOP})
+    // This is a negative test: the range check cannot be currently optimized
+    // because the index expression scale * i + offset contains short scaling
+    // (see PhaseIdealLoop::is_scaled_iv) and is thus not a candidate for long
+    // range check transformations. The two rules below verify that range check
+    // optimization does NOT take place.
+    @IR(failOn = { IRNode.LOOP})
+    @IR(counts = { IRNode.COUNTED_LOOP, "1"})
     public static void testStridePosScaleNegInIntLoop2(int start, int stop, long length, long offset) {
         final int scale = -2;
         final int stride = 1;
@@ -245,5 +265,59 @@ public class TestLongRangeChecks {
     @Run(test = "testStridePosScaleNegInIntLoop2")
     private void testStridePosScaleNegInIntLoop2_runner() {
         testStridePosScaleNegInIntLoop2(0, 100, 200, 198);
+    }
+
+    @Test
+    @IR(counts = { IRNode.LONG_COUNTED_LOOP, "1" })
+    @IR(failOn = { IRNode.COUNTED_LOOP, IRNode.LOOP })
+    public static void testStridePosScalePosShortLoop(long start, long stop, long length, long offset) {
+        final long scale = 1;
+        final long stride = 1;
+
+        // Loop runs for too few iterations. Transforming it wouldn't pay off.
+        for (long i = start; i < stop; i += stride) {
+            Objects.checkIndex(scale * i + offset, length);
+        }
+    }
+
+    @Run(test = "testStridePosScalePosShortLoop")
+    private void testStridePosScalePosShortLoop_runner() {
+        testStridePosScalePosShortLoop(0, 2, 2, 0);
+    }
+
+    @Test
+    @IR(counts = { IRNode.COUNTED_LOOP, "1" })
+    @IR(failOn = { IRNode.LOOP })
+    public static void testStridePosScalePosInIntLoopShortLoop1(int start, int stop, long length, long offset) {
+        final long scale = 2;
+        final int stride = 1;
+
+        // Same but with int loop
+        for (int i = start; i < stop; i += stride) {
+            Objects.checkIndex(scale * i + offset, length);
+        }
+    }
+
+    @Run(test = "testStridePosScalePosInIntLoopShortLoop1")
+    private void testStridePosScalePosInIntLoopShortLoop1_runner() {
+        testStridePosScalePosInIntLoopShortLoop1(0, 2, 4, 0);
+    }
+
+    @Test
+    @IR(counts = { IRNode.COUNTED_LOOP, "1" })
+    @IR(failOn = { IRNode.LOOP })
+    public static void testStridePosScalePosInIntLoopShortLoop2(long length, long offset) {
+        final long scale = 2;
+        final int stride = 1;
+
+        // Same but with int loop
+        for (int i = 0; i < 3; i += stride) {
+            Objects.checkIndex(scale * i + offset, length);
+        }
+    }
+
+    @Run(test = "testStridePosScalePosInIntLoopShortLoop2")
+    private void testStridePosScalePosInIntLoopShortLoop2_runner() {
+        testStridePosScalePosInIntLoopShortLoop2(6, 0);
     }
 }

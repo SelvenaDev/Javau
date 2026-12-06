@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2017, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2017, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -66,7 +66,7 @@ import static org.testng.Assert.fail;
 
 public class FlowAdapterPublisherTest implements HttpServerAdapters {
 
-    SSLContext sslContext;
+    private static final SSLContext sslContext = SimpleSSLContext.findSSLContext();
     HttpTestServer httpTestServer;     // HTTP/1.1    [ 4 servers ]
     HttpTestServer httpsTestServer;    // HTTPS/1.1
     HttpTestServer http2TestServer;    // HTTP/2 ( h2c )
@@ -233,8 +233,12 @@ public class FlowAdapterPublisherTest implements HttpServerAdapters {
     }
 
     private void assertMessage(Throwable t, String contains) {
-        if (!t.getMessage().contains(contains)) {
-            String error = "Exception message:[" + t.toString() + "] doesn't contain [" + contains + "]";
+        Throwable cause = t;
+        do {
+            if (cause.getMessage().contains(contains)) break;
+        } while ((cause = cause.getCause()) != null);
+        if (cause == null) {
+            String error = "Exception message:[" + t + "] doesn't contain [" + contains + "]";
             throw new AssertionError(error, t);
         }
     }
@@ -354,10 +358,6 @@ public class FlowAdapterPublisherTest implements HttpServerAdapters {
 
     @BeforeTest
     public void setup() throws Exception {
-        sslContext = new SimpleSSLContext().get();
-        if (sslContext == null)
-            throw new AssertionError("Unexpected null sslContext");
-
         httpTestServer = HttpTestServer.create(Version.HTTP_1_1);
         httpTestServer.addHandler(new HttpEchoHandler(), "/http1/echo");
         httpURI = "http://" + httpTestServer.serverAuthority() + "/http1/echo";

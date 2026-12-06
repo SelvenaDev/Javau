@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011, 2022, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2011, 2026, Oracle and/or its affiliates. All rights reserved.
  */
 /*
  * Licensed to the Apache Software Foundation (ASF) under one or more
@@ -21,24 +21,21 @@
 package com.sun.org.apache.xpath.internal.jaxp;
 
 import com.sun.org.apache.xalan.internal.res.XSLMessages;
-import com.sun.org.apache.xerces.internal.utils.XMLSecurityPropertyManager;
 import com.sun.org.apache.xpath.internal.res.XPATHErrorResources;
 import javax.xml.XMLConstants;
 import javax.xml.xpath.XPathFactory;
 import javax.xml.xpath.XPathFactoryConfigurationException;
 import javax.xml.xpath.XPathFunctionResolver;
 import javax.xml.xpath.XPathVariableResolver;
-import jdk.xml.internal.JdkConstants;
-import jdk.xml.internal.JdkProperty;
-import jdk.xml.internal.JdkXmlFeatures;
-import jdk.xml.internal.XMLSecurityManager;
+
+import jdk.xml.internal.*;
 
 /**
  * The XPathFactory builds XPaths.
  *
  * @author  Ramesh Mandava
  *
- * @LastModified: June 2025
+ * @LastModified: June 2026
  */
 public  class XPathFactoryImpl extends XPathFactory {
 
@@ -80,15 +77,11 @@ public  class XPathFactoryImpl extends XPathFactory {
         /**
          * javax.xml.xpath.XPathFactory implementation.
          */
-        @SuppressWarnings("removal")
         public XPathFactoryImpl() {
-            if (System.getSecurityManager() != null) {
-                _isSecureMode = true;
-                _isNotSecureProcessing = false;
-            }
-            _featureManager = new JdkXmlFeatures(!_isNotSecureProcessing);
-            _xmlSecMgr = new XMLSecurityManager(true);
-            _xmlSecPropMgr = new XMLSecurityPropertyManager();
+            JdkXmlConfig config = JdkXmlConfig.getInstance(false);
+            _xmlSecMgr = config.getXMLSecurityManager(true);
+            _featureManager = config.getXMLFeatures(true);
+            _xmlSecPropMgr = config.getXMLSecurityPropertyManager(true);
         }
 
         /**
@@ -191,6 +184,8 @@ public  class XPathFactoryImpl extends XPathFactory {
                 _isNotSecureProcessing = !value;
                 if (value && _featureManager != null) {
                     _featureManager.setFeature(JdkXmlFeatures.XmlFeature.ENABLE_EXTENSION_FUNCTION,
+                            JdkProperty.State.FSP, false);
+                    _featureManager.setFeature(JdkXmlFeatures.XmlFeature.JDK_XPATH_SYSTEM_PROPERTY,
                             JdkProperty.State.FSP, false);
                     _xmlSecMgr.setSecureProcessing(value);
                 }
@@ -348,12 +343,7 @@ public  class XPathFactoryImpl extends XPathFactory {
             throw new NullPointerException(fmsg);
          }
 
-        if (_xmlSecMgr != null &&
-                _xmlSecMgr.setLimit(name, JdkProperty.State.APIPROPERTY, value)) {
-            return;
-        }
-        if (_xmlSecPropMgr != null && _xmlSecPropMgr.find(name) != null &&
-                _xmlSecPropMgr.setValue(name, XMLSecurityPropertyManager.State.APIPROPERTY, value)) {
+        if (JdkXmlUtils.setProperty(_xmlSecMgr, _xmlSecPropMgr, name, value)) {
             return;
         }
 

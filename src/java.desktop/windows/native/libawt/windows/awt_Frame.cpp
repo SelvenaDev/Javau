@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1996, 2020, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 1996, 2024, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -910,9 +910,6 @@ MsgRouting AwtFrame::WmWindowPosChanging(LPARAM windowPos) {
 MsgRouting AwtFrame::WmSize(UINT type, int w, int h)
 {
     currentWmSizeState = type;
-    if (currentWmSizeState == SIZE_MINIMIZED) {
-        UpdateSecurityWarningVisibility();
-    }
 
     if (m_ignoreWmSize) {
         return mrDoDefault;
@@ -1264,7 +1261,7 @@ LRESULT AwtFrame::WinThreadExecProc(ExecuteArgs * args)
         }
 
         default:
-            AwtWindow::WinThreadExecProc(args);
+            DASSERT(FALSE);
             break;
     }
 

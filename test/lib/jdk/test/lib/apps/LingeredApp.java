@@ -79,7 +79,7 @@ import jdk.test.lib.util.CoreUtils;
  *
  *  After app termination (stopApp/waitAppTermination) its output is available
  *
- *   output = a.getAppOutput();
+ *   output = a.getOutput();
  *
  */
 public class LingeredApp {
@@ -587,6 +587,13 @@ public class LingeredApp {
         }
     }
 
+    static class SteadyStateLock {};
+
+    private static volatile boolean isReady = false;
+
+    protected static boolean isReady() {
+        return isReady;
+    }
 
     /**
      * This part is the application itself. First arg is optional "forceCrash".
@@ -617,7 +624,7 @@ public class LingeredApp {
         Path path = Paths.get(theLockFileName);
 
         try {
-            Object steadyStateObj = new Object();
+            Object steadyStateObj = new SteadyStateLock();
             synchronized(steadyStateObj) {
                 startSteadyStateThread(steadyStateObj);
                 if (forceCrash) {
@@ -627,6 +634,7 @@ public class LingeredApp {
                 while (Files.exists(path)) {
                     // Touch the lock to indicate our readiness
                     setLastModified(theLockFileName, epoch());
+                    isReady = true;
                     Thread.sleep(spinDelay);
                 }
             }

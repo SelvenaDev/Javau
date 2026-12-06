@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2005, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2005, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -25,25 +25,25 @@
 
 package com.sun.crypto.provider;
 
-import java.io.*;
-import java.lang.ref.Reference;
+import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
+import java.io.ObjectStreamException;
 import java.lang.ref.Cleaner;
-import java.nio.ByteBuffer;
-import java.nio.CharBuffer;
-import java.util.Arrays;
-import java.util.Locale;
-import java.security.MessageDigest;
-import java.security.KeyRep;
+import java.lang.ref.Reference;
 import java.security.GeneralSecurityException;
+import java.security.KeyRep;
+import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.spec.InvalidKeySpecException;
+import java.util.Arrays;
+import java.util.Locale;
 import javax.crypto.Mac;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.PBEKeySpec;
 
-import static java.nio.charset.StandardCharsets.UTF_8;
-
 import jdk.internal.ref.CleanerFactory;
+import sun.security.util.PBEUtil;
 
 /**
  * This class represents a PBE key derived using PBKDF2 defined
@@ -55,7 +55,7 @@ import jdk.internal.ref.CleanerFactory;
  * @author Valerie Peng
  *
  */
-final class PBKDF2KeyImpl implements javax.crypto.interfaces.PBEKey {
+public final class PBKDF2KeyImpl implements javax.crypto.interfaces.PBEKey {
 
     @java.io.Serial
     private static final long serialVersionUID = -2234868909660948157L;
@@ -63,23 +63,11 @@ final class PBKDF2KeyImpl implements javax.crypto.interfaces.PBEKey {
     private final char[] passwd;
     private final byte[] salt;
     private final int iterCount;
-    private byte[] key;
+    private final byte[] key;
 
     // The following fields are not Serializable. See writeReplace method.
-    private transient final Mac prf;
-    private transient Cleaner.Cleanable cleaner;
-
-    private static byte[] getPasswordBytes(char[] passwd) {
-        CharBuffer cb = CharBuffer.wrap(passwd);
-        ByteBuffer bb = UTF_8.encode(cb);
-
-        int len = bb.limit();
-        byte[] passwdBytes = new byte[len];
-        bb.get(passwdBytes, 0, len);
-        bb.clear().put(new byte[len]);
-
-        return passwdBytes;
-    }
+    private final transient Mac prf;
+    private final transient Cleaner.Cleanable cleaner;
 
     /**
      * Creates a PBE key from a given PBE key specification.
@@ -90,9 +78,10 @@ final class PBKDF2KeyImpl implements javax.crypto.interfaces.PBEKey {
     PBKDF2KeyImpl(PBEKeySpec keySpec, String prfAlgo)
         throws InvalidKeySpecException {
         this.passwd = keySpec.getPassword();
-        // Convert the password from char[] to byte[]
-        byte[] passwdBytes = getPasswordBytes(this.passwd);
+        // Convert the password from char[] to byte[] in UTF-8
+        byte[] passwdBytes = PBEUtil.encodePassword(this.passwd);
 
+        byte[] key = null;
         try {
             this.salt = keySpec.getSalt();
             if (salt == null) {
@@ -111,7 +100,7 @@ final class PBKDF2KeyImpl implements javax.crypto.interfaces.PBEKey {
                 throw new InvalidKeySpecException("Key length is negative");
             }
             this.prf = Mac.getInstance(prfAlgo, SunJCE.getInstance());
-            this.key = deriveKey(prf, passwdBytes, salt, iterCount, keyLength);
+            key = deriveKey(prf, passwdBytes, salt, iterCount, keyLength);
         } catch (NoSuchAlgorithmException nsae) {
             // not gonna happen; re-throw just in case
             throw new InvalidKeySpecException(nsae);
@@ -122,7 +111,7 @@ final class PBKDF2KeyImpl implements javax.crypto.interfaces.PBEKey {
             }
         }
         // Use the cleaner to zero the key when no longer referenced
-        final byte[] k = this.key;
+        final byte[] k = this.key = key;
         final char[] p = this.passwd;
         cleaner = CleanerFactory.cleaner().register(this,
                 () -> {
@@ -166,7 +155,7 @@ final class PBKDF2KeyImpl implements javax.crypto.interfaces.PBEKey {
                 @Override
                 public boolean equals(Object obj) {
                     if (this == obj) return true;
-                    if (this.getClass() != obj.getClass()) return false;
+                    if (obj == null || this.getClass() != obj.getClass()) return false;
                     SecretKey sk = (SecretKey)obj;
                     return algName.equalsIgnoreCase(
                         sk.getAlgorithm()) &&
@@ -257,31 +246,27 @@ final class PBKDF2KeyImpl implements javax.crypto.interfaces.PBEKey {
      * Calculates a hash code value for the object.
      * Objects that are equal will also have the same hashcode.
      */
+    @Override
     public int hashCode() {
         try {
-            int retval = 0;
-            for (int i = 1; i < this.key.length; i++) {
-                retval += this.key[i] * i;
-            }
-            return (retval ^= getAlgorithm().toLowerCase
-                    (Locale.ENGLISH).hashCode());
+            return Arrays.hashCode(this.key)
+                    ^ getAlgorithm().toLowerCase(Locale.ENGLISH).hashCode();
         } finally {
             // prevent this from being cleaned for the above block
             Reference.reachabilityFence(this);
         }
     }
 
+    @Override
     public boolean equals(Object obj) {
         try {
             if (obj == this) {
                 return true;
             }
 
-            if (!(obj instanceof SecretKey)) {
+            if (!(obj instanceof SecretKey that)) {
                 return false;
             }
-
-            SecretKey that = (SecretKey) obj;
 
             if (!(that.getAlgorithm().equalsIgnoreCase(getAlgorithm()))) {
                 return false;

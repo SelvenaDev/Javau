@@ -53,7 +53,7 @@ final class DHPrivateKey implements PrivateKey,
     private static final BigInteger PKCS8_VERSION = BigInteger.ZERO;
 
     // the private key
-    private BigInteger x;
+    private final BigInteger x;
 
     // the key bytes, without the algorithm information
     // cannot be final as it's re-assigned for deserialization
@@ -69,7 +69,7 @@ final class DHPrivateKey implements PrivateKey,
     private final BigInteger g;
 
     // the private-value length (optional)
-    private int l;
+    private final int l;
 
     private static class DHComponents {
         final BigInteger x;
@@ -306,18 +306,18 @@ final class DHPrivateKey implements PrivateKey,
      * Calculates a hash code value for the object.
      * Objects that are equal will also have the same hashcode.
      */
+    @Override
     public int hashCode() {
         return Objects.hash(x, p, g);
     }
 
+    @Override
     public boolean equals(Object obj) {
         if (this == obj) return true;
 
-        if (!(obj instanceof javax.crypto.interfaces.DHPrivateKey)) {
+        if (!(obj instanceof javax.crypto.interfaces.DHPrivateKey other)) {
             return false;
         }
-        javax.crypto.interfaces.DHPrivateKey other =
-                (javax.crypto.interfaces.DHPrivateKey) obj;
         DHParameterSpec otherParams = other.getParams();
         return ((this.x.compareTo(other.getX()) == 0) &&
                 (this.p.compareTo(otherParams.getP()) == 0) &&

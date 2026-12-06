@@ -22,7 +22,6 @@
  *
  */
 
-#include "precompiled.hpp"
 #include "classfile/javaClasses.inline.hpp"
 #include "code/codeBlob.hpp"
 #include "code/codeCache.hpp"
@@ -33,18 +32,19 @@
 #include "gc/shared/gcWhen.hpp"
 #include "jfr/leakprofiler/leakProfiler.hpp"
 #include "jfr/recorder/checkpoint/jfrCheckpointWriter.hpp"
-#include "jfr/recorder/checkpoint/types/jfrType.hpp"
-#include "jfr/recorder/jfrRecorder.hpp"
 #include "jfr/recorder/checkpoint/types/jfrThreadGroupManager.hpp"
 #include "jfr/recorder/checkpoint/types/jfrThreadState.hpp"
+#include "jfr/recorder/checkpoint/types/jfrType.hpp"
+#include "jfr/recorder/jfrRecorder.hpp"
 #include "jfr/support/jfrThreadLocal.hpp"
-#include "jfr/writers/jfrJavaEventWriter.hpp"
 #include "jfr/utilities/jfrThreadIterator.hpp"
+#include "jfr/writers/jfrJavaEventWriter.hpp"
 #include "memory/iterator.hpp"
 #include "memory/metaspace.hpp"
 #include "memory/metaspaceUtils.hpp"
 #include "memory/referenceType.hpp"
 #include "memory/universe.hpp"
+#include "nmt/nmtCommon.hpp"
 #include "oops/compressedOops.hpp"
 #include "runtime/flags/jvmFlag.hpp"
 #include "runtime/javaThread.hpp"
@@ -53,7 +53,6 @@
 #include "runtime/safepoint.hpp"
 #include "runtime/synchronizer.hpp"
 #include "runtime/vmOperations.hpp"
-#include "services/nmtCommon.hpp"
 #ifdef COMPILER2
 #include "opto/compile.hpp"
 #include "opto/node.hpp"
@@ -114,7 +113,7 @@ void JfrCheckpointThreadClosure::do_thread(Thread* t) {
 
 void JfrThreadConstantSet::serialize(JfrCheckpointWriter& writer) {
   JfrCheckpointThreadClosure tc(writer);
-  JfrJavaThreadIterator javathreads(false); // include not yet live threads (_thread_new)
+  JfrJavaThreadIterator javathreads;
   while (javathreads.has_next()) {
     JavaThread* const jt = javathreads.next();
     if (jt->jfr_thread_local()->should_write()) {
@@ -310,9 +309,26 @@ void JfrThreadConstant::serialize(JfrCheckpointWriter& writer) {
     JfrThreadGroupManager::thread_group_id(JavaThread::cast(_thread), Thread::current());
   writer.write(thread_group_id);
   writer.write<bool>(is_vthread); // isVirtual
-    if (thread_group_id > 1) {
+  if (thread_group_id > 1) {
     JfrThreadGroupManager::serialize(writer, thread_group_id, _to_blob);
   }
+  // VirtualThread threadgroup already serialized invariant.
+}
+
+// This serializer is used when the vthread name cannot
+// be determined because we cannot access any oops.
+void JfrSimplifiedVirtualThreadConstant::serialize(JfrCheckpointWriter & writer) {
+  writer.write_key(_vtid);
+  // Write the null string categorically as the os name for virtual threads.
+  writer.write((const char*)nullptr); // os name
+  writer.write(0); // os id
+  // vthread name cannot be determined for this simplified version.
+  // This is because we cannot access any oops.
+  writer.write_empty_string();
+  writer.write(_vtid); // java tid
+  // java thread group - VirtualThread threadgroup reserved id 1
+  writer.write(1);
+  writer.write<bool>(true); // isVirtual
   // VirtualThread threadgroup already serialized invariant.
 }
 
@@ -335,10 +351,10 @@ void CompilerTypeConstant::serialize(JfrCheckpointWriter& writer) {
 }
 
 void NMTTypeConstant::serialize(JfrCheckpointWriter& writer) {
-  writer.write_count(mt_number_of_types);
-  for (int i = 0; i < mt_number_of_types; ++i) {
+  writer.write_count(mt_number_of_tags);
+  for (int i = 0; i < mt_number_of_tags; ++i) {
     writer.write_key(i);
-    MEMFLAGS flag = NMTUtil::index_to_flag(i);
-    writer.write(NMTUtil::flag_to_name(flag));
+    MemTag mem_tag = NMTUtil::index_to_tag(i);
+    writer.write(NMTUtil::tag_to_name(mem_tag));
   }
 }
